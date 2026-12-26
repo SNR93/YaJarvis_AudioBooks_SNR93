@@ -1,0 +1,31 @@
+{
+    "id":  "audiobooks-snr93",
+    "name":  "Аудиокниги SNR93",
+    "version":  "1.1.0",
+    "description":  "Аудиокниги с Aknigi24 и Knigavuhe: выбор исполнения, поиск и продолжение прослушивания.",
+    "author":  "SNR93",
+    "kind":  "lua",
+    "main":  "main.lua",
+    "api":  1,
+    "category":  "media",
+    "icon":  "book",
+    "provides":  [
+                     "tools",
+                     "commands",
+                     "music"
+                 ],
+    "permissions":  [
+                        "tools",
+                        "commands",
+                        "network",
+                        "storage",
+                        "timers"
+                    ],
+    "network_allow":  [
+                          "aknigi24.com",
+                          "*.aknigi24.com",
+                          "knigavuhe.org",
+                          "*.knigavuhe.org"
+                      ],
+    "min_core":  "0.10.35"
+}
