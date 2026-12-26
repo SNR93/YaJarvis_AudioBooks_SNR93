@@ -42,6 +42,17 @@ local function html_to_text(value)
     return trim(value)
 end
 
+local function normalize_cover_url(value, base)
+    value = trim(decode_html_entities(value))
+    if value == "" then return "" end
+    if value:match("^data:image/") then return value end
+    if value:match("^https://") then return value end
+    if value:match("^http://") then return "https://" .. value:sub(8) end
+    if value:match("^//") then return "https:" .. value end
+    if value:sub(1, 1) == "/" then return base .. value end
+    return base .. "/" .. value
+end
+
 local function parse_search_results(html)
     local results = {}
     local seen = {}
@@ -102,6 +113,7 @@ local function pick_best_slug(results, query)
 end
 
 local function fetch_search(query)
+    if not source_enabled("aknigi24") then return nil, "Источник Aknigi24 выключен в настройках плагина." end
     local html, err = fetch_page("/search?q=" .. jarvis.urlencode(query))
     if not html then return nil, err end
     local results = parse_search_results(html)
@@ -141,6 +153,13 @@ local function parse_book_page(html)
     end
     local description = html:match('<meta[^>]-name="description"[^>]-content="([^"]*)"') or ""
     description = html_to_text(description)
+    local cover = tostring(data.cover or "")
+    if trim(cover) == "" then
+        cover = html:match('<meta[^>]-property="og:image"[^>]-content="([^"]+)"')
+            or html:match('<meta[^>]-content="([^"]+)"[^>]-property="og:image"')
+            or html:match('<meta[^>]-name="twitter:image"[^>]-content="([^"]+)"')
+            or ""
+    end
     local author = description:match("[Аа]втор%s+([^,%.]+)") or ""
     local reader = description:match("читает%s+([^,%.]+)") or ""
     return {
@@ -150,13 +169,14 @@ local function parse_book_page(html)
         author = trim(author),
         reader = trim(reader),
         url = tostring(data.url or ""),
-        cover = tostring(data.cover or ""),
+        cover = normalize_cover_url(cover, BASE),
         chapterBase = chapter_base,
         chapters = data.chapters
     }, nil
 end
 
 local function fetch_book(slug)
+    if not source_enabled("aknigi24") then return nil, "Источник Aknigi24 выключен в настройках плагина." end
     slug = tostring(slug or "")
     if slug == "" or not slug:match("^[%w%-]+$") then return nil, "Некорректный адрес книги" end
     local html, err = fetch_page("/book/" .. slug)
@@ -167,6 +187,7 @@ local function fetch_book(slug)
 end
 
 local function fetch_book_by_id(book_id)
+    if not source_enabled("aknigi24") then return nil, "Источник Aknigi24 выключен в настройках плагина." end
     book_id = tostring(book_id or "")
     if not book_id:match("^%d+$") then return nil, "Некорректный ID аудиокниги" end
     if current_book and current_book.provider ~= "knigavuhe" and tostring(current_book.bookId) == book_id then return current_book end

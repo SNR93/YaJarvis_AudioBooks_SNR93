@@ -39,6 +39,7 @@ local function parse_knig_search_results(html)
 end
 
 local function fetch_knig_search(query)
+    if not source_enabled("knigavuhe") then return nil, "Источник Knigavuhe выключен в настройках плагина." end
     local html, err = fetch_knig_page("/search/?q=" .. jarvis.urlencode(query))
     if not html then return nil, err end
     local results = parse_knig_search_results(html)
@@ -66,6 +67,7 @@ local function valid_knig_audio_url(url)
 end
 
 local function fetch_knig_book_by_id(book_id, slug)
+    if not source_enabled("knigavuhe") then return nil, "Источник Knigavuhe выключен в настройках плагина." end
     book_id = tostring(book_id or "")
     if not book_id:match("^%d+$") then return nil, "Некорректный ID книги Knigavuhe" end
     local body, err = fetch_knig_page("/ajax/book_data/" .. book_id .. "/")
@@ -80,7 +82,7 @@ local function fetch_knig_book_by_id(book_id, slug)
     end
     if tostring(source_book.id or data.id or "") ~= book_id then return nil, "ID книги Knigavuhe не совпал" end
     if source_book.blocked == true or source_book.partner_url ~= nil or source_book.intro_continuation_url ~= nil then
-        return nil, "Полная версия этой книги недоступна для воспроизведения через плеер"
+        return nil, "Knigavuhe не предоставляет полную версию этой книги для воспроизведения в плеере. Попробуйте найти её на другом источнике.", "restricted"
     end
 
     local chapters = {}
@@ -113,12 +115,13 @@ local function fetch_knig_book_by_id(book_id, slug)
         author = collect_person_names(source_book.authors),
         reader = collect_person_names(source_book.readers),
         url = canonical,
-        cover = tostring(source_book.cover_square or source_book.cover or ""),
+        cover = normalize_cover_url(source_book.cover_square or source_book.cover or "", KNIG_BASE),
         chapters = chapters
     }, nil
 end
 
 local function fetch_knig_book_by_slug(slug)
+    if not source_enabled("knigavuhe") then return nil, "Источник Knigavuhe выключен в настройках плагина." end
     slug = tostring(slug or "")
     if slug == "" or not slug:match("^[%w%-]+$") then return nil, "Некорректный адрес книги Knigavuhe" end
     local html, err = fetch_knig_page("/book/" .. slug .. "/")
@@ -129,12 +132,12 @@ local function fetch_knig_book_by_slug(slug)
     return fetch_knig_book_by_id(book_id, slug)
 end
 
-local function find_preferred_knig_result(results)
+local function find_preferred_source_result(results, provider)
     local preferences = load_preferences()
     for _, result in ipairs(results) do
         local saved = preferences[preference_key(result)]
         if type(saved) == "table" and tostring(saved.bookId or "") == tostring(result.bookId) then
-            return result
+            if provider == nil or result.provider == provider then return result end
         end
     end
     return nil

@@ -28,3 +28,7 @@ end
 local function fetch_knig_page(path)
     return fetch_site(KNIG_BASE, path)
 end
+
+local function fetch_aknigame_page(path)
+    return fetch_site(AKNIGAME_BASE, path)
+end

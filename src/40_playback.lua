@@ -1,7 +1,7 @@
 -- ===== Воспроизведение =====
 
 local function chapter_url(book, n)
-    if book.provider == "knigavuhe" then
+    if book.provider == "knigavuhe" or book.provider == "aknigame" then
         for _, chapter in ipairs(book.chapters or {}) do
             if tonumber(chapter.n) == tonumber(n) then return chapter.url end
         end
@@ -11,7 +11,7 @@ local function chapter_url(book, n)
 end
 
 local function chapter_title(book, n)
-    if book.provider == "knigavuhe" then
+    if book.provider == "knigavuhe" or book.provider == "aknigame" then
         for _, chapter in ipairs(book.chapters or {}) do
             if tonumber(chapter.n) == tonumber(n) then return tostring(chapter.title or "Часть") end
         end
@@ -59,12 +59,12 @@ local function chapter_queue(book)
     for _, id in ipairs(ids) do
         if id ~= tonumber(book.chapter) then
             items[#items + 1] = {
-                ID = book.provider == "knigavuhe"
-                    and ("knigavuhe:" .. tostring(book.bookId) .. ":" .. tostring(id))
+                ID = (book.provider == "knigavuhe" or book.provider == "aknigame")
+                    and (book.provider .. ":" .. tostring(book.bookId) .. ":" .. tostring(id))
                     or (tostring(book.bookId) .. ":" .. tostring(id)),
-                Title = book.provider == "knigavuhe" and chapter_title(book, id)
+                Title = (book.provider == "knigavuhe" or book.provider == "aknigame") and chapter_title(book, id)
                     or ("Глава " .. tostring(id) .. " из " .. tostring(total)),
-                Author = book.provider == "knigavuhe"
+                Author = (book.provider == "knigavuhe" or book.provider == "aknigame")
                     and (tostring(book.author or "") .. (book.reader and book.reader ~= "" and (" · читает " .. book.reader) or ""))
                     or tostring(book.title or ""),
                 Album = "Аудиокнига",
@@ -127,9 +127,44 @@ local function stop_current()
     return true
 end
 
-local function play_chapter(book, chapter_num, pos)
+local function close_active_dialog()
+    if jarvis.dialog and jarvis.dialog.close then
+        pcall(jarvis.dialog.close)
+    end
+end
+
+local function fetch_fresh_book(book)
+    if type(book) ~= "table" then return nil, "Не удалось определить аудиокнигу." end
+    if not source_enabled(book.provider or "aknigi24") then
+        return nil, "Источник " .. source_label(book.provider) .. " выключен в настройках плагина."
+    end
+    if book.provider == "knigavuhe" then
+        return fetch_knig_book_by_id(book.bookId, book.slug)
+    end
+    if book.provider == "aknigame" then
+        return fetch_aknigame_book_by_id(book.bookId, book.slug)
+    end
+    if type(book.slug) == "string" and book.slug ~= "" then
+        return fetch_book(book.slug)
+    end
+    return fetch_book_by_id(book.bookId)
+end
+
+local function play_chapter(book, chapter_num, pos, skip_start_refresh, recovery_attempted)
+    if not source_enabled(book.provider or "aknigi24") then
+        return nil, "Источник " .. source_label(book.provider or "aknigi24") .. " выключен в настройках плагина."
+    end
     local url = chapter_url(book, chapter_num)
-    if type(url) ~= "string" or url == "" then return nil, "Не найден аудиофайл выбранной главы." end
+    if type(url) ~= "string" or url == "" then
+        if not skip_start_refresh then
+            local fresh, refresh_err = fetch_fresh_book(book)
+            if fresh and has_chapter(fresh, chapter_num) then
+                return play_chapter(fresh, chapter_num, pos, true, false)
+            end
+            return nil, refresh_err or "Не найден аудиофайл выбранной главы."
+        end
+        return nil, "Не найден аудиофайл выбранной главы."
+    end
     local dur = chapter_duration(book, chapter_num)
     dev_log("play_chapter book=" .. tostring(book.bookId) .. " ch=" .. tostring(chapter_num) .. " pos=" .. tostring(pos))
     local ok, result = pcall(jarvis.audio.play, url, {
@@ -139,6 +174,16 @@ local function play_chapter(book, chapter_num, pos)
     if not ok or type(result) ~= "table" or result.ok == false or tonumber(result.generation) == nil then
         if ok and type(result) == "table" and result.ok ~= false then stop_audio() end
         local reason = type(result) == "table" and result.error or nil
+        if not skip_start_refresh then
+            local fresh, refresh_err = fetch_fresh_book(book)
+            if fresh and has_chapter(fresh, chapter_num) then
+                local msg, retry_err = play_chapter(fresh, chapter_num, pos, true, false)
+                if msg then return msg, nil end
+                reason = retry_err or reason
+            elseif refresh_err then
+                reason = tostring(reason or "") .. (reason and "; " or "") .. tostring(refresh_err)
+            end
+        end
         return nil, reason and ("Не удалось запустить воспроизведение: " .. tostring(reason))
             or "Не удалось запустить воспроизведение. Проверьте доступность хоста аудиопотока в network_allow."
     end
@@ -156,14 +201,84 @@ local function play_chapter(book, chapter_num, pos)
         chapter = tonumber(chapter_num) or 1,
         pos = tonumber(pos) or 0,
         generation = tonumber(result.generation),
-        finished = false
+        finished = false,
+        refresh_attempted = recovery_attempted == true,
+        last_error = ""
     }
     is_paused = false
     set_position(current_book, current_book.chapter, current_book.pos)
-    if current_book.provider == "knigavuhe" then remember_preference(current_book) end
+    if current_book.provider == "knigavuhe" or current_book.provider == "aknigame" then
+        remember_preference(current_book)
+    end
     return "Включаю «" .. book.title .. "»" ..
         (book.reader and book.reader ~= "" and (", читает " .. book.reader) or "") ..
         ", " .. chapter_title(book, chapter_num) .. ".", nil
+end
+
+local function seek_target(book, chapter_num, current_pos, delta, current_duration)
+    local ids = chapter_ids(book)
+    local index = nil
+    for i, id in ipairs(ids) do
+        if id == tonumber(chapter_num) then
+            index = i
+            break
+        end
+    end
+    if not index then return nil, nil, "Не найдена текущая глава." end
+    local current_index = index
+
+    local target = (tonumber(current_pos) or 0) + (tonumber(delta) or 0)
+    while target < 0 and index > 1 do
+        local previous_duration = chapter_duration(book, ids[index - 1])
+        if not previous_duration or previous_duration <= 0 then
+            return nil, nil, "Не могу перемотать назад через главу без длительности."
+        end
+        index = index - 1
+        target = previous_duration + target
+    end
+    if target < 0 then target = 0 end
+
+    local duration = chapter_duration(book, ids[index])
+    if index == current_index and tonumber(current_duration) and tonumber(current_duration) > 0 then
+        duration = tonumber(current_duration)
+    end
+    while duration and duration > 0 and target >= duration and index < #ids do
+        target = target - duration
+        index = index + 1
+        duration = chapter_duration(book, ids[index])
+        if (not duration or duration <= 0) and target > 0 then
+            return nil, nil, "Не могу перемотать вперёд через главу без длительности."
+        end
+    end
+    if duration and duration > 0 and index == #ids and target >= duration then
+        target = math.max(0, duration - 1)
+    end
+    return ids[index], target, nil
+end
+
+local function seek_current(delta)
+    if not current_book then return nil, "Аудиокнига не играет." end
+    local audio, owned = read_audio_state()
+    if not current_book then return nil, "Аудиокнига больше не активна." end
+    local current_pos = owned and (tonumber(audio.pos) or current_book.pos or 0) or (current_book.pos or 0)
+    local duration = owned and tonumber(audio.dur) or nil
+    local chapter, pos, err = seek_target(current_book, current_book.chapter, current_pos, delta, duration)
+    if not chapter then return nil, err end
+
+    if is_paused then
+        current_book.chapter = chapter
+        current_book.pos = pos
+        current_book.finished = false
+        current_book.last_error = ""
+        set_position(current_book, chapter, pos)
+        return "Перемотал " .. (tonumber(delta) < 0 and "назад" or "вперёд") ..
+            " на " .. tostring(math.floor(math.abs(tonumber(delta) or 0))) .. " секунд.", nil
+    end
+
+    local _, play_err = play_chapter(current_book, chapter, pos)
+    if play_err then return nil, play_err end
+    return "Перемотал " .. (tonumber(delta) < 0 and "назад" or "вперёд") ..
+        " на " .. tostring(math.floor(math.abs(tonumber(delta) or 0))) .. " секунд.", nil
 end
 
 local function start_book(book, from_position)
@@ -182,13 +297,19 @@ local function start_book(book, from_position)
         local duration = chapter_duration(book, chapter)
         if duration and pos >= duration then pos = math.max(0, duration - 1) end
     end
-    return play_chapter(book, chapter, pos)
+    local message, err = play_chapter(book, chapter, pos)
+    if message then close_active_dialog() end
+    return message, err
 end
 
 local function resume_book()
     if current_book and current_book.finished then
-        local first_chapter = chapter_ids(current_book)[1] or 1
-        return play_chapter(current_book, first_chapter, 0)
+        local book, err = fetch_fresh_book(current_book)
+        if not book then return nil, err end
+        local first_chapter = chapter_ids(book)[1] or 1
+        local message, play_err = play_chapter(book, first_chapter, 0)
+        if message then close_active_dialog() end
+        return message, play_err
     end
     if current_book then
         local audio, owned = read_audio_state()
@@ -196,7 +317,14 @@ local function resume_book()
             return "Аудиокнига уже играет.", nil
         end
         local pos = math.max(0, (tonumber(current_book.pos) or 0) - 10)
-        return play_chapter(current_book, current_book.chapter, pos)
+        local book, err = fetch_fresh_book(current_book)
+        if not book then return nil, err end
+        if not has_chapter(book, current_book.chapter) then
+            return nil, "Сохранённая глава больше недоступна."
+        end
+        local message, play_err = play_chapter(book, current_book.chapter, pos)
+        if message then close_active_dialog() end
+        return message, play_err
     end
 
     local positions = prune_positions()
@@ -212,14 +340,55 @@ local function resume_book()
         end
     end
     if not latest_id then return nil, "Нет сохранённой аудиокниги для продолжения." end
+    if not source_enabled(type(latest_rec) == "table" and latest_rec.provider or "aknigi24") then
+        local provider = type(latest_rec) == "table" and latest_rec.provider or "aknigi24"
+        return nil, "Источник " .. source_label(provider) .. " выключен в настройках плагина."
+    end
     local book, err
     if type(latest_rec) == "table" and latest_rec.provider == "knigavuhe" then
         book, err = fetch_knig_book_by_id(latest_rec.bookId or latest_id, latest_rec.slug)
+    elseif type(latest_rec) == "table" and latest_rec.provider == "aknigame" then
+        book, err = fetch_aknigame_book_by_id(latest_rec.bookId or latest_id, latest_rec.slug)
     else
         book, err = fetch_book_by_id(latest_rec and (latest_rec.bookId or latest_id) or latest_id)
     end
     if not book then return nil, err end
     return start_book(book, true)
+end
+
+local function recover_failed_stream(audio)
+    if not current_book then return end
+    local failed_generation = tonumber(audio and audio.generation)
+    if failed_generation and current_book.last_error_generation == failed_generation then return end
+    current_book.last_error_generation = failed_generation
+    local pos = math.max(0, tonumber(audio and audio.pos) or current_book.pos or 0)
+    current_book.pos = pos
+    set_position(current_book, current_book.chapter, pos)
+
+    if current_book.refresh_attempted then
+        current_book.last_error = "свежая аудиоссылка тоже не запустилась"
+        is_paused = true
+        pcall(jarvis.status, "Не удалось восстановить аудиопоток. Скажите «продолжи», чтобы попробовать снова.")
+        return
+    end
+
+    local book, refresh_err = fetch_fresh_book(current_book)
+    if book and has_chapter(book, current_book.chapter) then
+        local chapter = current_book.chapter
+        local msg, play_err = play_chapter(book, chapter, pos, true, true)
+        if msg then
+            current_book.last_error = ""
+            dev_log("refreshed expired audio URL for chapter " .. tostring(chapter))
+            return
+        end
+        refresh_err = play_err
+    end
+
+    current_book.last_error = "не удалось обновить аудиоссылку"
+    dev_log("audio URL refresh failed: " .. tostring(refresh_err or audio.error or "unknown error"))
+    is_paused = true
+    set_position(current_book, current_book.chapter, pos)
+    pcall(jarvis.status, "Не удалось обновить ссылку на аудиокнигу. Скажите «продолжи», чтобы попробовать снова.")
 end
 
 local function next_chapter()
@@ -261,14 +430,24 @@ local function ensure_watch_timer()
         set_position(current_book, current_book.chapter, pos)
         current_book.pos = pos
 
+        if audio.playing == true and current_book.refresh_attempted then
+            current_book.refresh_attempted = false
+        end
+
         if audio.ended == true and not advancing then
             advancing = true
-            if not adjacent_chapter(current_book, current_book.chapter, 1) then
-                clear_position(current_book)
-                current_book.finished = true
+            local audio_error = trim(audio.error or "")
+            if audio_error ~= "" then
+                recover_failed_stream(audio)
             else
-                local _, err = next_chapter()
-                if err then dev_log("chapter auto-advance failed: " .. tostring(err)) end
+                mark_chapter_completed(current_book, current_book.chapter)
+                if not adjacent_chapter(current_book, current_book.chapter, 1) then
+                    clear_position(current_book)
+                    current_book.finished = true
+                else
+                    local _, err = next_chapter()
+                    if err then dev_log("chapter auto-advance failed: " .. tostring(err)) end
+                end
             end
             advancing = false
         end

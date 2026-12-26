@@ -4,6 +4,7 @@ $moduleNames = @(
     'src\00_shared.lua',
     'src\10_http.lua',
     'src\20_aknigi.lua',
+    'src\25_aknigame.lua',
     'src\30_knigavuhe.lua',
     'src\40_playback.lua',
     'src\50_plugin.lua'

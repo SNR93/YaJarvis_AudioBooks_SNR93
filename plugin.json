@@ -1,14 +1,20 @@
 {
     "id":  "audiobooks-snr93",
     "name":  "Аудиокниги SNR93",
-    "version":  "1.1.0",
-    "description":  "Аудиокниги с Aknigi24 и Knigavuhe: выбор исполнения, поиск и продолжение прослушивания.",
+    "version":  "1.7.0",
+    "description":  "Аудиокниги с Aknigi24, Knigavuhe и Akniga.me: выбор источников и исполнителя, главы и перемотка.",
     "author":  "SNR93",
     "kind":  "lua",
     "main":  "main.lua",
     "api":  1,
     "category":  "media",
     "icon":  "book",
+    "actions":  [
+                     {
+                         "id":  "manage-books",
+                         "label":  "Управление отслеживаемыми книгами"
+                     }
+                 ],
     "provides":  [
                      "tools",
                      "commands",
@@ -19,13 +25,39 @@
                         "commands",
                         "network",
                         "storage",
-                        "timers"
+                        "timers",
+                        "dialog"
                     ],
     "network_allow":  [
                           "aknigi24.com",
                           "*.aknigi24.com",
                           "knigavuhe.org",
-                          "*.knigavuhe.org"
+                          "*.knigavuhe.org",
+                          "akniga.me",
+                          "*.akniga.me"
                       ],
-    "min_core":  "0.10.35"
+    "settings":  [
+                      {
+                          "key":  "source_aknigi24_enabled",
+                          "label":  "Использовать Aknigi24",
+                          "type":  "bool",
+                          "default":  true,
+                          "hint":  "Если выключить, поиск и воспроизведение с Aknigi24 будут отключены."
+                      },
+                      {
+                          "key":  "source_knigavuhe_enabled",
+                          "label":  "Использовать Knigavuhe",
+                          "type":  "bool",
+                          "default":  true,
+                          "hint":  "Если выключить, поиск и воспроизведение с Knigavuhe будут отключены."
+                      },
+                      {
+                          "key":  "source_aknigame_enabled",
+                          "label":  "Использовать Akniga.me",
+                          "type":  "bool",
+                          "default":  true,
+                          "hint":  "Если выключить, поиск и воспроизведение с Akniga.me будут отключены."
+                      }
+                  ],
+    "min_core":  "0.11.6"
 }
