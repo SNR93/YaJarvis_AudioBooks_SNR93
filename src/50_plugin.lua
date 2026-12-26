@@ -1,7 +1,9 @@
 -- ===== Тексты =====
 
 local function now_playing_text()
-    if not current_book then return "Аудиокнига не играет." end
+    if not current_book or book_scope(current_book) ~= active_scope() then
+        return "Для этого пользователя аудиокнига не играет."
+    end
     local audio, owned = read_audio_state()
     if not current_book then return "Аудиокнига не играет." end
     local pos = owned and (tonumber(audio.pos) or current_book.pos or 0) or (current_book.pos or 0)
@@ -281,9 +283,21 @@ return {
             pcall(jarvis.timers.cancel, watch_timer_id)
             watch_timer_id = nil
         end
-        if current_book then stop_current() end
+        if current_book then stop_current(true) end
         pcall(jarvis.store.set, POSITIONS_KEY, nil)
         pcall(jarvis.store.set, PREFERENCES_KEY, nil)
+        local raw_ids = setting(SPEAKER_IDS_KEY)
+        local ok, ids = pcall(jarvis.json.decode, raw_ids ~= "" and raw_ids or "[]")
+        if ok and type(ids) == "table" then
+            for _, value in ipairs(ids) do
+                local id = valid_speaker_id(type(value) == "table" and value.id or value)
+                if id then
+                    pcall(jarvis.store.set, POSITIONS_KEY .. "_user_" .. id, nil)
+                    pcall(jarvis.store.set, PREFERENCES_KEY .. "_user_" .. id, nil)
+                end
+            end
+        end
+        pcall(jarvis.store.set, SPEAKER_IDS_KEY, nil)
         pcall(jarvis.store.set, LEGACY_COOKIE_KEY, nil)
     end,
 
@@ -291,13 +305,14 @@ return {
         if current_book and not source_enabled(current_book.provider or "aknigi24") then
             local title = current_book.title
             local provider = current_book.provider or "aknigi24"
-            stop_current()
+            stop_current(true)
             jarvis.status("Источник " .. source_label(provider) .. " выключен. «" .. tostring(title) ..
                 "» остановлена, позиция сохранена.")
         end
     end,
 
-    command = function(text)
+    command = function(text, ctx)
+        set_active_speaker(ctx)
         local q = normalize_text(text)
 
         if q == "найди аудиокнигу" then
@@ -359,9 +374,82 @@ return {
 
     panel_action = function(req)
         if type(req) ~= "table" then return { message = "Некорректный запрос." } end
+        if req.action == "migrate-shared-history" then
+            local speakers = known_speakers()
+            local function find_speaker(id)
+                id = valid_speaker_id(id)
+                if not id then return nil end
+                for _, speaker in ipairs(speakers) do
+                    if speaker.id == id then return speaker end
+                end
+                return nil
+            end
+
+            if req.step == "confirm-migration" then
+                if req.value == "cancel" then return { message = "Перенос отменён. Общая история сохранена." } end
+                local target_id = tostring(req.value or ""):match("^migrate:([A-Za-z0-9_%-]+)$")
+                local target = find_speaker(target_id)
+                if not target then return { message = "Этот голосовой профиль больше не найден. Откройте перенос и выберите профиль заново." } end
+
+                if current_book and book_scope(current_book) == SHARED_SCOPE then
+                    local audio, owned = read_audio_state()
+                    if owned then save_live_position(audio) end
+                end
+                local result, err = move_shared_history_to(target.id)
+                if not result then return { message = err } end
+                if current_book and book_scope(current_book) == SHARED_SCOPE then
+                    current_book.speaker_id = target.id
+                    current_book.speaker_scope_bound = true
+                end
+                local name = trim(target.name)
+                if name == "" then name = "выбранный профиль" end
+                return {
+                    message = "Общая история перенесена в профиль «" .. name .. "»: " ..
+                        tostring(result.books) .. " записей книг и " .. tostring(result.preferences) ..
+                        " предпочтений озвучки. Общая история очищена."
+                }
+            end
+
+            if req.step == "choose-target" then
+                local target = find_speaker(req.value)
+                if not target then return { message = "Выберите профиль из списка." } end
+                local name = trim(target.name)
+                if name == "" then name = "профиль " .. target.id:sub(-6) end
+                return {
+                    prompt = {
+                        step = "confirm-migration",
+                        type = "select",
+                        label = "Перенести общую историю в «" .. name .. "»?",
+                        options = {
+                            { value = "cancel", label = "Отмена, оставить общую историю" },
+                            { value = "migrate:" .. target.id, label = "Перенести и очистить общую историю" }
+                        }
+                    }
+                }
+            end
+
+            if #speakers == 0 then
+                return { message = "Пока нет известных голосовых профилей. Пусть нужный пользователь произнесёт любую команду, чтобы плагин распознал его голос, затем откройте перенос снова." }
+            end
+            local options = {}
+            for _, speaker in ipairs(speakers) do
+                local name = trim(speaker.name)
+                if name == "" then name = "профиль " .. speaker.id:sub(-6) end
+                options[#options + 1] = { value = speaker.id, label = name }
+            end
+            return {
+                prompt = {
+                    step = "choose-target",
+                    type = "select",
+                    label = "Выберите профиль для общей истории",
+                    options = options
+                }
+            }
+        end
+
         if req.action == "manage-books" then
-            local function sorted_records()
-                local positions = prune_positions()
+            local function sorted_records(scope)
+                local positions = prune_positions(scope)
                 local records = {}
                 for key, record in pairs(positions) do
                     if type(record) == "table" and trim(record.title) ~= "" then
@@ -375,6 +463,31 @@ return {
                     return title_a < title_b
                 end)
                 return positions, records
+            end
+
+            local function owner_prompt()
+                local options = {}
+                local shared_positions = prune_positions(SHARED_SCOPE)
+                if next(shared_positions) ~= nil then
+                    local _, records = sorted_records(SHARED_SCOPE)
+                    options[#options + 1] = { value = "owner:shared", label = "Без профиля — " .. tostring(#records) .. " книг" }
+                end
+                for _, speaker in ipairs(known_speakers()) do
+                    local _, records = sorted_records(speaker.id)
+                    options[#options + 1] = {
+                        value = "owner:" .. speaker.id,
+                        label = scope_label(speaker.id) .. " — " .. tostring(#records) .. " книг"
+                    }
+                end
+                if #options == 0 then return { message = "Профили голосов ещё не распознаны, отслеживаемых книг нет." } end
+                return {
+                    prompt = {
+                        step = "choose-owner",
+                        type = "select",
+                        label = "Выберите профиль, чьи книги нужно посмотреть",
+                        options = options
+                    }
+                }
             end
 
             local function book_label(item)
@@ -404,28 +517,30 @@ return {
                 return label
             end
 
-            local function page_prompt(records, first)
+            local function page_prompt(scope, records, first)
                 local page_size = 96
                 first = math.max(1, math.min(math.floor(tonumber(first) or 1), #records))
                 local last = math.min(#records, first + page_size - 1)
+                local token = scope_token(scope)
                 local options = {}
                 for index = first, last do
                     options[#options + 1] = {
-                        value = records[index].key,
+                        value = "book:" .. token .. ":" .. records[index].key,
                         label = book_label(records[index])
                     }
                 end
                 if first > 1 then
-                    options[#options + 1] = { value = "__page:" .. tostring(math.max(1, first - page_size)), label = "← Предыдущие книги" }
+                    options[#options + 1] = { value = "__page:" .. token .. ":" .. tostring(math.max(1, first - page_size)), label = "← Предыдущие книги" }
                 end
                 if last < #records then
-                    options[#options + 1] = { value = "__page:" .. tostring(last + 1), label = "Следующие книги →" }
+                    options[#options + 1] = { value = "__page:" .. token .. ":" .. tostring(last + 1), label = "Следующие книги →" }
                 end
+                options[#options + 1] = { value = "__back", label = "← К списку профилей" }
                 return {
                     prompt = {
                         step = "choose-book",
                         type = "select",
-                        label = "Выберите книгу для удаления",
+                        label = "Книги профиля «" .. scope_label(scope) .. "»",
                         options = options
                     }
                 }
@@ -433,48 +548,73 @@ return {
 
             if req.step == "confirm-delete" then
                 if req.value == "cancel" then return { message = "Удаление отменено." } end
-                local position_key = tostring(req.value or ""):match("^delete:(.+)$")
+                local token, position_key = tostring(req.value or ""):match("^delete:([^:]+):(.+)$")
                 if not position_key then return { message = "Не удалось определить книгу для удаления." } end
-                local positions = prune_positions()
+                local scope = parse_scope_token(token)
+                if not scope then return { message = "Не удалось определить профиль владельца книги." } end
+                local positions = prune_positions(scope)
                 local record = positions[position_key]
                 if type(record) ~= "table" then return { message = "Книга уже отсутствует в отслеживаемых." } end
                 local title = tostring(record.title or position_key)
-                local was_playing = current_book and book_position_key(current_book) == position_key or false
-                if was_playing then stop_current() end
-                positions = prune_positions()
+                local owner_name = scope_label(scope)
+                local was_playing = current_book and book_scope(current_book) == scope
+                    and book_position_key(current_book) == position_key or false
+                if was_playing then stop_current(true) end
+                positions = prune_positions(scope)
                 positions[position_key] = nil
-                local saved = pcall(jarvis.store.set, POSITIONS_KEY, jarvis.json.encode(positions))
+                local saved = pcall(jarvis.store.set, storage_key(POSITIONS_KEY, scope), jarvis.json.encode(positions))
                 if not saved then return { message = "Не получилось сохранить удаление книги. Попробуйте ещё раз." } end
+                forget_preference({
+                    provider = record.provider or "aknigi24",
+                    bookId = tostring(record.bookId or position_key),
+                    speaker_id = scope_user_id(scope),
+                    speaker_scope_bound = true
+                })
                 return {
-                    message = "Удалил «" .. title .. "» из отслеживаемых книг." ..
+                    message = "Удалил «" .. title .. "» из профиля «" .. owner_name .. "»." ..
                         (was_playing and " Воспроизведение остановлено." or "")
                 }
             end
 
-            local positions, records = sorted_records()
-            if #records == 0 then return { message = "Отслеживаемых книг нет." } end
+            if req.step == "choose-owner" then
+                local token = tostring(req.value or ""):match("^owner:([^:]+)$")
+                local scope = parse_scope_token(token)
+                if not scope then return owner_prompt() end
+                local _, records = sorted_records(scope)
+                if #records == 0 then return { message = "У профиля «" .. scope_label(scope) .. "» пока нет отслеживаемых книг." } end
+                return page_prompt(scope, records, 1)
+            end
+
             if req.step == "choose-book" then
-                local next_page = tostring(req.value or ""):match("^__page:(%d+)$")
-                if next_page then return page_prompt(records, tonumber(next_page)) end
-                local position_key = tostring(req.value or "")
+                if req.value == "__back" then return owner_prompt() end
+                local token, next_page = tostring(req.value or ""):match("^__page:([^:]+):(%d+)$")
+                if token then
+                    local scope = parse_scope_token(token)
+                    local _, records = sorted_records(scope)
+                    return page_prompt(scope, records, tonumber(next_page))
+                end
+                local raw_scope, position_key = tostring(req.value or ""):match("^book:([^:]+):(.+)$")
+                local scope = parse_scope_token(raw_scope)
+                if not scope or not position_key then return { message = "Не удалось определить профиль или книгу." } end
+                local positions = prune_positions(scope)
                 local record = positions[position_key]
                 if type(record) ~= "table" then return { message = "Книга уже отсутствует в отслеживаемых." } end
                 return {
                     prompt = {
                         step = "confirm-delete",
                         type = "select",
-                        label = "Удалить «" .. tostring(record.title or position_key) .. "»?",
+                        label = "Удалить «" .. tostring(record.title or position_key) .. "» у профиля «" .. scope_label(scope) .. "»?",
                         options = {
                             { value = "cancel", label = "Оставить книгу" },
-                            { value = "delete:" .. position_key, label = "Удалить книгу" }
+                            { value = "delete:" .. scope_token(scope) .. ":" .. position_key, label = "Удалить эту книгу у этого профиля" }
                         }
                     }
                 }
             end
-            return page_prompt(records, 1)
+            return owner_prompt()
         end
         if req.action == "clear_positions" then
-            pcall(jarvis.store.set, POSITIONS_KEY, "{}")
+            pcall(jarvis.store.set, storage_key(POSITIONS_KEY, active_scope()), "{}")
             return { message = "Сохранённые позиции очищены." }
         end
         if req.action == "show_positions" then
@@ -594,6 +734,39 @@ return {
             return "Остановились на главе " .. tostring(chapter) .. ", " .. time_label
         end
 
+        local function book_items_for_scope(scope)
+            local positions = prune_positions(scope)
+            local books = {}
+            for key, record in pairs(positions) do
+                if type(record) == "table" and trim(record.title) ~= "" then
+                    local provider = record.provider or tostring(key):match("^(%a+):") or "aknigi24"
+                    if source_enabled(provider) then
+                        local book_id = tostring(record.bookId or tostring(key):gsub("^%a+:", ""))
+                        local cover_base = provider == "knigavuhe" and KNIG_BASE or (provider == "aknigame" and AKNIGAME_BASE or BASE)
+                        local cover = normalize_cover_url(record.cover, cover_base)
+                        local author = trim(record.author)
+                        if trim(record.reader) ~= "" then
+                            author = author .. (author ~= "" and " · " or "") .. "озв. " .. trim(record.reader)
+                        end
+                        local progress = tracked_status(record)
+                        if progress ~= "" then author = author .. (author ~= "" and " · " or "") .. progress end
+                        books[#books + 1] = {
+                            ID = "audiobooks-book:" .. scope_token(scope) .. ":" .. provider .. ":" .. book_id,
+                            Title = tostring(record.title),
+                            Author = author,
+                            kind = "track",
+                            Art = cover,
+                            Thumb = cover,
+                            Count = tonumber(record.chapterCount) or 0,
+                            source = "audiobooks-snr93"
+                        }
+                    end
+                end
+            end
+            table.sort(books, function(a, b) return norm_cmd(a.Title) < norm_cmd(b.Title) end)
+            return books
+        end
+
         if op == "state" or op == "snapshot" then
             local snapshot = state()
             return { state = snapshot, value = snapshot }
@@ -623,12 +796,12 @@ return {
         end
 
         if op == "stop" then
-            stop_current()
+            if not stop_current() then return { error = "Для этого пользователя аудиокнига не играет.", state = state() } end
             return { state = state(), value = true }
         end
 
         if op == "seek" then
-            if not current_book then return { error = "Ничего не играет.", state = state() } end
+            if not current_book_matches_active_speaker() then return { error = "Для этого пользователя аудиокнига не играет.", state = state() } end
             local audio, owned = read_audio_state()
             if not current_book then return { error = "Аудиокнига больше не активна.", state = state() } end
             local delta = tonumber(args.delta)
@@ -728,6 +901,45 @@ return {
 
         if op == "play_id" then
             local id = tostring(args.id or "")
+            local book_scope_token, book_provider, book_id = id:match("^audiobooks%-book:([^:]+):([^:]+):(%d+)$")
+            if book_scope_token then
+                local scope = parse_scope_token(book_scope_token)
+                if not scope or (book_provider ~= "aknigi24" and book_provider ~= "knigavuhe" and book_provider ~= "aknigame") then
+                    return { error = "Книга в плейлисте профиля больше недоступна.", state = state() }
+                end
+                if not source_enabled(book_provider) then
+                    return { error = "Источник " .. source_label(book_provider) .. " выключен в настройках плагина.", state = state() }
+                end
+                local record = prune_positions(scope)[position_key_for(book_provider, book_id)]
+                if type(record) ~= "table" then return { error = "Книга больше не сохранена в этом профиле.", state = state() } end
+                local book, fetch_err = fetch_fresh_book(record)
+                if not book then return { error = fetch_err or "Не удалось загрузить книгу.", state = state() } end
+                book.speaker_id = scope_user_id(scope)
+                book.speaker_scope_bound = true
+                local msg, err = start_book(book, true, scope)
+                if err then return { error = err, state = state() } end
+                return { value = msg, state = state() }
+            end
+            local scope_token_value, scoped_provider, scoped_book_id, scoped_chapter = id:match("^audiobooks%-chapter:([^:]+):([^:]+):(%d+):(%d+)$")
+            if scope_token_value then
+                local scope = parse_scope_token(scope_token_value)
+                if not scope then return { error = "Голосовой профиль больше не найден.", state = state() } end
+                if not source_enabled(scoped_provider) then
+                    return { error = "Источник " .. source_label(scoped_provider) .. " выключен в настройках плагина.", state = state() }
+                end
+                local positions = prune_positions(scope)
+                local record = positions[position_key_for(scoped_provider, scoped_book_id)]
+                if type(record) ~= "table" then return { error = "Книга больше не сохранена в этом профиле.", state = state() } end
+                local book, fetch_err = fetch_fresh_book(record)
+                if not book then return { error = fetch_err or "Не удалось загрузить книгу.", state = state() } end
+                book.speaker_id = scope_user_id(scope)
+                book.speaker_scope_bound = true
+                local chapter = tonumber(scoped_chapter)
+                if not has_chapter(book, chapter) then return { error = "Глава книги больше недоступна.", state = state() } end
+                local msg, err = play_chapter(book, chapter, 0)
+                if err then return { error = err, state = state() } end
+                return { value = msg, state = state() }
+            end
             local aknigame_book_id, aknigame_slug, aknigame_chapter = id:match("^aknigame:(%d+):([%w%-_]+):(%d+)$")
             if aknigame_book_id then
                 if not source_enabled("aknigame") then
@@ -743,6 +955,8 @@ return {
                 if not has_chapter(book, chapter) then
                     return { error = "Глава книги Akniga.me больше недоступна.", state = state() }
                 end
+                book.speaker_id = active_speaker_id
+                book.speaker_scope_bound = true
                 local msg, err = play_chapter(book, chapter, 0)
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
@@ -773,6 +987,8 @@ return {
                 if not has_chapter(book, knig_track_id) then
                     return { error = "Часть книги Knigavuhe больше недоступна.", state = state() }
                 end
+                book.speaker_id = active_speaker_id
+                book.speaker_scope_bound = true
                 local msg, err = play_chapter(book, knig_track_id, 0)
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
@@ -805,6 +1021,8 @@ return {
                 if not has_chapter(book, chapter_num) then
                     return { error = "Audiobook chapter is no longer available.", state = state() }
                 end
+                book.speaker_id = active_speaker_id
+                book.speaker_scope_bound = true
                 local msg, err = play_chapter(book, chapter_num, 0)
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
@@ -845,53 +1063,94 @@ return {
             return { value = msg, state = state() }
         end
 
-        if op == "library" then
-            local positions = prune_positions()
-            local books = {}
-            for key, record in pairs(positions) do
-                if type(record) == "table" and trim(record.title) ~= "" then
-                    local provider = record.provider or tostring(key):match("^(%a+):") or "aknigi24"
-                    if source_enabled(provider) then
-                        local book_id = tostring(record.bookId or tostring(key):gsub("^%a+:", ""))
-                        local cover_base = provider == "knigavuhe" and KNIG_BASE or (provider == "aknigame" and AKNIGAME_BASE or BASE)
-                        local cover = normalize_cover_url(record.cover, cover_base)
-                        if cover == "" then
-                            local refreshed = fetch_fresh_book(record)
-                            if refreshed then
-                                set_position(refreshed, record.chapter, record.pos)
-                                cover = normalize_cover_url(refreshed.cover, cover_base)
-                                record.cover = cover
-                                record.chapterCount = type(refreshed.chapters) == "table" and #refreshed.chapters or record.chapterCount
-                                record.title = refreshed.title or record.title
-                                record.author = refreshed.author or record.author
-                                record.reader = refreshed.reader or record.reader
-                            end
-                        end
-                        local author = trim(record.author)
-                        if trim(record.reader) ~= "" then
-                            author = author .. (author ~= "" and " · " or "") .. "озв. " .. trim(record.reader)
-                        end
-                        local progress = tracked_status(record)
-                        if progress ~= "" then author = author .. (author ~= "" and " · " or "") .. progress end
-                        books[#books + 1] = {
-                            ID = "tracked:" .. provider .. ":" .. book_id,
-                            Title = tostring(record.title),
-                            Author = author,
-                            kind = "playlist",
-                            Art = cover,
-                            Thumb = cover,
-                            Count = tonumber(record.chapterCount) or 0,
-                            source = "audiobooks-snr93"
-                        }
-                    end
+        if op == "play_playlist" then
+            local playlist_id = tostring(args.id or "")
+            local token, provider, book_id = playlist_id:match("^audiobooks%-book:([^:]+):([^:]+):(%d+)$")
+            local scope = token and parse_scope_token(token) or nil
+            local records = {}
+            if token then
+                if not scope or (provider ~= "aknigi24" and provider ~= "knigavuhe" and provider ~= "aknigame") then
+                    return { error = "Плейлист книги больше недоступен.", state = state() }
+                end
+                local record = prune_positions(scope)[position_key_for(provider, book_id)]
+                if type(record) == "table" and source_enabled(provider) then records[1] = record end
+            else
+                provider, book_id = playlist_id:match("^tracked:([^:]+):(%d+)$")
+                if provider == "aknigi24" or provider == "knigavuhe" or provider == "aknigame" then
+                    scope = active_scope()
+                    local record = prune_positions(scope)[position_key_for(provider, book_id)]
+                    if type(record) == "table" and source_enabled(provider) then records[1] = record end
                 end
             end
-            table.sort(books, function(a, b) return norm_cmd(a.Title) < norm_cmd(b.Title) end)
+            if not token and #records == 0 then
+                token = playlist_id:match("^audiobooks%-profile:([^:]+)$")
+                scope = parse_scope_token(token)
+                if not scope then return { error = "Плейлист профиля больше недоступен.", state = state() } end
+                local positions = prune_positions(scope)
+                for key, record in pairs(positions) do
+                    local record_provider = type(record) == "table" and (record.provider or tostring(key):match("^(%a+):")) or nil
+                    if record_provider and type(record) == "table" and source_enabled(record_provider) then
+                        records[#records + 1] = record
+                    end
+                end
+                table.sort(records, function(a, b) return norm_cmd(a.title) < norm_cmd(b.title) end)
+            end
+            if #records == 0 then return { error = "В этом профиле нет книг, доступных для воспроизведения.", state = state() } end
+            if args.shuffle == true and #records > 1 then
+                for index = #records, 2, -1 do
+                    local other = math.random(index)
+                    records[index], records[other] = records[other], records[index]
+                end
+            end
+            local index = math.floor(tonumber(args.index) or 0) + 1
+            if args.shuffle == true or token and provider ~= nil then index = 1 end
+            index = math.max(1, math.min(index, #records))
+            audiobook_playlist_queue = { scope = scope, records = records, index = index }
+            local book, fetch_err = fetch_fresh_book(records[index])
+            if not book then
+                audiobook_playlist_queue = nil
+                return { error = fetch_err or "Не удалось загрузить книгу из плейлиста.", state = state() }
+            end
+            book.speaker_id = scope_user_id(scope)
+            book.speaker_scope_bound = true
+            local msg, play_err = start_book(book, true, scope, true)
+            if play_err then
+                audiobook_playlist_queue = nil
+                return { error = play_err, state = state() }
+            end
+            return { value = msg, state = state() }
+        end
+
+        if op == "library" then
+            local playlists = {}
+            for _, speaker in ipairs(known_speakers()) do
+                local books = book_items_for_scope(speaker.id)
+                playlists[#playlists + 1] = {
+                    ID = "audiobooks-profile:" .. speaker.id,
+                    Title = scope_label(speaker.id),
+                    Author = tostring(#books) .. " книг",
+                    kind = "playlist",
+                    Count = #books,
+                    source = "audiobooks-snr93"
+                }
+            end
+            local shared_positions = prune_positions(SHARED_SCOPE)
+            if next(shared_positions) ~= nil then
+                local books = book_items_for_scope(SHARED_SCOPE)
+                playlists[#playlists + 1] = {
+                    ID = "audiobooks-profile:shared",
+                    Title = "Без профиля",
+                    Author = tostring(#books) .. " книг",
+                    kind = "playlist",
+                    Count = #books,
+                    source = "audiobooks-snr93"
+                }
+            end
             return {
                 value = {
                     liked = false,
-                    playlists = books,
-                    items = books,
+                    playlists = playlists,
+                    items = playlists,
                     sections = empty_array(),
                     albums = empty_array(),
                     artists = empty_array()
@@ -902,18 +1161,35 @@ return {
 
         if op == "playlist_items" or op == "playlist_tracks" then
             local playlist_id = tostring(args.id or args.playlist_id or "")
-            local provider, book_id = playlist_id:match("^tracked:(aknigi24):(%d+)$")
-            if not provider then provider, book_id = playlist_id:match("^tracked:(knigavuhe):(%d+)$") end
-            if not provider then provider, book_id = playlist_id:match("^tracked:(aknigame):(%d+)$") end
-            if not provider then return { error = "Книга не найдена в списке плейлистов.", state = state() } end
-            local positions = prune_positions()
-            local position_key = (provider == "knigavuhe" or provider == "aknigame") and (provider .. ":" .. book_id) or book_id
+            local profile_token = playlist_id:match("^audiobooks%-profile:([^:]+)$")
+            if profile_token then
+                local scope = parse_scope_token(profile_token)
+                if not scope then return { error = "Голосовой профиль больше не найден.", state = state() } end
+                local books = book_items_for_scope(scope)
+                return { value = { items = books, tracks = books, title = scope_label(scope) }, state = state() }
+            end
+
+            local token, provider, book_id = playlist_id:match("^audiobooks%-book:([^:]+):([^:]+):(%d+)$")
+            local scope = token and parse_scope_token(token) or nil
+            if not token then
+                provider, book_id = playlist_id:match("^tracked:([^:]+):(%d+)$")
+                if provider == "aknigi24" or provider == "knigavuhe" or provider == "aknigame" then
+                    scope = active_scope()
+                end
+            end
+            if not scope or (provider ~= "aknigi24" and provider ~= "knigavuhe" and provider ~= "aknigame") then
+                return { error = "Книга не найдена в списке профиля.", state = state() }
+            end
+            local positions = prune_positions(scope)
+            local position_key = position_key_for(provider, book_id)
             local record = positions[position_key]
             if type(record) ~= "table" then return { error = "Книга больше не сохранена в плейлистах.", state = state() } end
             local book, fetch_error = fetch_fresh_book(record)
             if not book then return { error = fetch_error or "Не удалось загрузить главы книги.", state = state() } end
+            book.speaker_id = scope_user_id(scope)
+            book.speaker_scope_bound = true
             set_position(book, record.chapter, record.pos)
-            positions = prune_positions()
+            positions = prune_positions(scope)
             record = positions[position_key] or record
 
             local completed = {}
@@ -928,11 +1204,7 @@ return {
                 elseif tonumber(record.chapter) == chapter_id and (tonumber(record.pos) or 0) > 0 then
                     title = title .. " (" .. tracked_status(record) .. ")"
                 end
-                local track_id = provider == "aknigame"
-                    and ("aknigame:" .. book_id .. ":" .. tostring(book.slug) .. ":" .. tostring(chapter_id))
-                    or (provider == "knigavuhe"
-                        and ("knigavuhe:" .. book_id .. ":" .. tostring(chapter_id))
-                        or (book_id .. ":" .. tostring(chapter_id)))
+                local track_id = "audiobooks-chapter:" .. scope_token(scope) .. ":" .. provider .. ":" .. book_id .. ":" .. tostring(chapter_id)
                 local author = tostring(book.author or "")
                 if trim(book.reader) ~= "" then author = author .. (author ~= "" and " · " or "") .. "озв. " .. trim(book.reader) end
                 chapters[#chapters + 1] = {

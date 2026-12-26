@@ -1,7 +1,7 @@
 {
     "id":  "audiobooks-snr93",
     "name":  "Аудиокниги SNR93",
-    "version":  "1.7.0",
+    "version": "1.10.1",
     "description":  "Аудиокниги с Aknigi24, Knigavuhe и Akniga.me: выбор источников и исполнителя, главы и перемотка.",
     "author":  "SNR93",
     "kind":  "lua",
@@ -12,7 +12,11 @@
     "actions":  [
                      {
                          "id":  "manage-books",
-                         "label":  "Управление отслеживаемыми книгами"
+                         "label":  "Профили и их книги"
+                      },
+                      {
+                          "id":  "migrate-shared-history",
+                          "label":  "Перенести общую историю к профилю"
                      }
                  ],
     "provides":  [

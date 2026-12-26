@@ -109,8 +109,12 @@ local function save_live_position(audio)
     set_position(current_book, current_book.chapter, current_book.pos)
 end
 
+local function current_book_matches_active_speaker()
+    return current_book ~= nil and book_scope(current_book) == active_scope()
+end
+
 local function pause_current()
-    if not current_book then return false end
+    if not current_book_matches_active_speaker() then return false end
     local audio, owned = read_audio_state()
     if not current_book then return false end
     if owned then save_live_position(audio); stop_audio() end
@@ -118,12 +122,14 @@ local function pause_current()
     return true
 end
 
-local function stop_current()
+local function stop_current(force)
     if not current_book then return false end
+    if force ~= true and not current_book_matches_active_speaker() then return false end
     local audio, owned = read_audio_state()
     if owned then save_live_position(audio); stop_audio() end
     current_book = nil
     is_paused = false
+    audiobook_playlist_queue = nil
     return true
 end
 
@@ -151,6 +157,16 @@ local function fetch_fresh_book(book)
 end
 
 local function play_chapter(book, chapter_num, pos, skip_start_refresh, recovery_attempted)
+    if not book.speaker_scope_bound and book.speaker_id == nil and current_book
+        and tostring(current_book.bookId) == tostring(book.bookId)
+        and (current_book.provider or "aknigi24") == (book.provider or "aknigi24") then
+        book.speaker_id = current_book.speaker_id
+        book.speaker_scope_bound = current_book.speaker_scope_bound == true
+    end
+    if not book.speaker_scope_bound then
+        book.speaker_id = active_speaker_id
+        book.speaker_scope_bound = true
+    end
     if not source_enabled(book.provider or "aknigi24") then
         return nil, "Источник " .. source_label(book.provider or "aknigi24") .. " выключен в настройках плагина."
     end
@@ -196,6 +212,8 @@ local function play_chapter(book, chapter_num, pos, skip_start_refresh, recovery
         slug = book.slug,
         url = book.url,
         cover = book.cover,
+        speaker_id = book.speaker_id,
+        speaker_scope_bound = true,
         chapterBase = book.chapterBase,
         chapters = book.chapters,
         chapter = tonumber(chapter_num) or 1,
@@ -257,7 +275,7 @@ local function seek_target(book, chapter_num, current_pos, delta, current_durati
 end
 
 local function seek_current(delta)
-    if not current_book then return nil, "Аудиокнига не играет." end
+    if not current_book_matches_active_speaker() then return nil, "Для этого пользователя аудиокнига не играет." end
     local audio, owned = read_audio_state()
     if not current_book then return nil, "Аудиокнига больше не активна." end
     local current_pos = owned and (tonumber(audio.pos) or current_book.pos or 0) or (current_book.pos or 0)
@@ -281,8 +299,11 @@ local function seek_current(delta)
         " на " .. tostring(math.floor(math.abs(tonumber(delta) or 0))) .. " секунд.", nil
 end
 
-local function start_book(book, from_position)
-    local map = prune_positions()
+local function start_book(book, from_position, speaker_scope, keep_playlist_queue)
+    speaker_scope = speaker_scope or active_scope()
+    book.speaker_id = scope_user_id(speaker_scope)
+    book.speaker_scope_bound = true
+    local map = prune_positions(speaker_scope)
     local rec = map[book_position_key(book)]
     local chapter = chapter_ids(book)[1] or 1
     local pos = 0
@@ -297,13 +318,41 @@ local function start_book(book, from_position)
         local duration = chapter_duration(book, chapter)
         if duration and pos >= duration then pos = math.max(0, duration - 1) end
     end
+    if keep_playlist_queue ~= true then audiobook_playlist_queue = nil end
     local message, err = play_chapter(book, chapter, pos)
     if message then close_active_dialog() end
     return message, err
 end
 
+local function advance_playlist_queue(completed_scope)
+    local queue = audiobook_playlist_queue
+    if type(queue) ~= "table" or queue.scope ~= completed_scope then return false end
+    queue.index = (tonumber(queue.index) or 0) + 1
+    local record = type(queue.records) == "table" and queue.records[queue.index] or nil
+    if type(record) ~= "table" then
+        audiobook_playlist_queue = nil
+        return false
+    end
+    local book, err = fetch_fresh_book(record)
+    if not book then
+        audiobook_playlist_queue = nil
+        pcall(jarvis.status, "Не удалось продолжить плейлист книг: " .. tostring(err or "книга недоступна"))
+        return false
+    end
+    book.speaker_id = scope_user_id(queue.scope)
+    book.speaker_scope_bound = true
+    local _, play_err = start_book(book, true, queue.scope, true)
+    if play_err then
+        audiobook_playlist_queue = nil
+        pcall(jarvis.status, "Не удалось продолжить плейлист книг: " .. tostring(play_err))
+        return false
+    end
+    return true
+end
+
 local function resume_book()
-    if current_book and current_book.finished then
+    local owns_current_book = current_book and book_scope(current_book) == active_scope()
+    if owns_current_book and current_book.finished then
         local book, err = fetch_fresh_book(current_book)
         if not book then return nil, err end
         local first_chapter = chapter_ids(book)[1] or 1
@@ -311,7 +360,7 @@ local function resume_book()
         if message then close_active_dialog() end
         return message, play_err
     end
-    if current_book then
+    if owns_current_book then
         local audio, owned = read_audio_state()
         if not is_paused and owned and audio.playing == true then
             return "Аудиокнига уже играет.", nil
@@ -327,7 +376,7 @@ local function resume_book()
         return message, play_err
     end
 
-    local positions = prune_positions()
+    local positions = prune_positions(active_scope())
     local latest_id, latest_updated = nil, -1
     local latest_rec = nil
     for book_id, rec in pairs(positions) do
@@ -353,6 +402,8 @@ local function resume_book()
         book, err = fetch_book_by_id(latest_rec and (latest_rec.bookId or latest_id) or latest_id)
     end
     if not book then return nil, err end
+    book.speaker_id = active_speaker_id
+    book.speaker_scope_bound = true
     return start_book(book, true)
 end
 
@@ -391,8 +442,8 @@ local function recover_failed_stream(audio)
     pcall(jarvis.status, "Не удалось обновить ссылку на аудиокнигу. Скажите «продолжи», чтобы попробовать снова.")
 end
 
-local function next_chapter()
-    if not current_book then return nil, "Ничего не играет." end
+local function next_chapter(force)
+    if force ~= true and not current_book_matches_active_speaker() then return nil, "Для этого пользователя аудиокнига не играет." end
     if not is_paused then
         local _, owned = read_audio_state()
         if not owned then return nil, "Аудиокнига больше не активна." end
@@ -405,7 +456,7 @@ local function next_chapter()
 end
 
 local function prev_chapter()
-    if not current_book then return nil, "Ничего не играет." end
+    if not current_book_matches_active_speaker() then return nil, "Для этого пользователя аудиокнига не играет." end
     if not is_paused then
         local _, owned = read_audio_state()
         if not owned then return nil, "Аудиокнига больше не активна." end
@@ -443,9 +494,11 @@ local function ensure_watch_timer()
                 mark_chapter_completed(current_book, current_book.chapter)
                 if not adjacent_chapter(current_book, current_book.chapter, 1) then
                     clear_position(current_book)
-                    current_book.finished = true
+                    if not advance_playlist_queue(book_scope(current_book)) then
+                        current_book.finished = true
+                    end
                 else
-                    local _, err = next_chapter()
+                    local _, err = next_chapter(true)
                     if err then dev_log("chapter auto-advance failed: " .. tostring(err)) end
                 end
             end
