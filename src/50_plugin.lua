@@ -1,8 +1,13 @@
 -- ===== Тексты =====
 
-local function now_playing_text()
-    if not current_book or book_scope(current_book) ~= active_scope() then
+local function now_playing_text(scope)
+    scope = scope or active_scope()
+    if not current_book or book_scope(current_book) ~= scope then
         return "Для этого пользователя аудиокнига не играет."
+    end
+    if type(pending_playback) == "table" and pending_playback.status == "pending"
+        and tonumber(pending_playback.generation) == tonumber(current_book.generation) then
+        return "Запуск «" .. tostring(current_book.title or "аудиокниги") .. "» ещё проверяется: плеер буферизуется."
     end
     local audio, owned = read_audio_state()
     if not current_book then return "Аудиокнига не играет." end
@@ -16,6 +21,21 @@ local function now_playing_text()
     return status .. current_book.title .. "»" .. people .. ", " ..
         chapter_title(current_book, current_book.chapter) .. ", позиция " .. tostring(math.floor(pos)) .. " секунд." ..
         (current_book.last_error and current_book.last_error ~= "" and (" Ошибка потока: " .. current_book.last_error .. ".") or "")
+end
+
+local function profile_scope_for_tool(args)
+    if #known_speakers() == 0 then return SHARED_SCOPE end
+    local name = type(args) == "table" and args.profile_name or nil
+    local speaker_id = speaker_id_by_name(name)
+    if speaker_id then
+        dialog_speaker_id = speaker_id
+        active_speaker_id = speaker_id
+        return speaker_id
+    end
+    if valid_speaker_id(dialog_speaker_id) then return dialog_speaker_id end
+    if valid_speaker_id(active_speaker_id) then return active_speaker_id end
+    close_active_dialog()
+    return nil
 end
 
 local function parse_seek_command(query)
@@ -251,8 +271,9 @@ local function resolve_book_query(query)
     return nil, table.concat(lines, "\n")
 end
 
-local function positions_text()
-    local map = prune_positions()
+local function positions_text(scope)
+    scope = scope or active_scope()
+    local map = prune_positions(scope)
     local lines = {}
     for id, rec in pairs(map) do
         if type(rec) == "table" then
@@ -260,14 +281,18 @@ local function positions_text()
             if rec.reader and rec.reader ~= "" then
                 people = people .. (people ~= "" and "; " or "") .. "читает " .. rec.reader
             end
-            local source = rec.provider == "knigavuhe" and "Knigavuhe" or "Aknigi24"
+            local source = source_label(rec.provider or "aknigi24")
             lines[#lines + 1] = tostring(rec.title or id) .. (people ~= "" and (" — " .. people) or "") ..
                 " (" .. source .. "): глава " .. tostring(rec.chapter) ..
                 ", " .. tostring(math.floor(tonumber(rec.pos) or 0)) .. " с"
         end
     end
-    if #lines == 0 then return "Сохранённых позиций нет." end
-    return table.concat(lines, "\n")
+    if #lines == 0 then
+        return "В сохранённой истории профиля «" .. scope_label(scope) .. "» книг нет."
+    end
+    table.sort(lines, function(a, b) return norm_cmd(a) < norm_cmd(b) end)
+    return "Сохранённые книги профиля «" .. scope_label(scope) .. "» (" .. tostring(#lines) .. "):\n" ..
+        table.concat(lines, "\n")
 end
 
 return {
@@ -311,15 +336,55 @@ return {
         end
     end,
 
+    on_event = function(event)
+        if type(event) ~= "table" then return end
+        local event_type = tostring(event.type or "")
+        local source = tostring(event.source or "")
+        if event_type == "dialog.ended"
+            or event_type == "dialog.listening" and (source == "word" or source == "слово"
+                or source == "кнопка в настройках" or source == "ready") then
+            dialog_speaker_id = nil
+            active_speaker_id = nil
+        end
+    end,
+
     command = function(text, ctx)
-        set_active_speaker(ctx)
+        local speaker_id = set_active_speaker(ctx)
         local q = normalize_text(text)
+        local saved_books_query = q:gsub("[?!.]+$", "")
+        local is_saved_books_query = saved_books_query == "какие книги я сейчас читаю"
+            or saved_books_query == "какие книги сейчас читаю"
+            or saved_books_query == "какие книги я читаю"
+            or saved_books_query == "какие книги читаю"
+            or saved_books_query == "какие книги я слушаю"
+            or saved_books_query == "какие аудиокниги я слушаю"
+            or saved_books_query == "что я сейчас читаю"
+            or saved_books_query == "список сохранённых книг"
+            or saved_books_query == "список сохраненных книг"
+            or saved_books_query == "покажи сохранённые книги"
+            or saved_books_query == "покажи сохраненные книги"
+        local search_query = q:match("^найди аудиокнигу%s+(.+)$") or q:match("^поиск аудиокниги%s+(.+)$")
+        local play_query = q:match("^включи аудиокнигу%s+(.+)$") or q:match("^слушай аудиокнигу%s+(.+)$")
+        local is_audiobook_command = is_saved_books_query or q == "найди аудиокнигу" or search_query ~= nil or play_query ~= nil
+            or q == "следующая глава" or q == "следующая" or q == "предыдущая глава" or q == "предыдущая"
+            or parse_seek_command(q) ~= nil or q == "пауза" or q == "стоп" or q == "останови"
+            or q == "остановить" or q == "продолжить" or q == "продолжи" or q == "играй"
+            or q == "где я остановился" or q == "что играет" or q == "останови аудиокнигу"
+
+        if not speaker_id and #known_speakers() > 0 and is_audiobook_command then
+            close_active_dialog()
+            return "Я не узнал вас по голосу. Попробуйте ещё раз."
+        end
+
+        if is_saved_books_query then
+            return positions_text()
+        end
 
         if q == "найди аудиокнигу" then
             return "Назовите книгу: скажите «найди аудиокнигу <название>»."
         end
 
-        local query = q:match("^найди аудиокнигу%s+(.+)$") or q:match("^поиск аудиокниги%s+(.+)$")
+        local query = search_query
         if query and query ~= "" then
             local results, err = search_books(query)
             if not results then return err end
@@ -331,7 +396,6 @@ return {
             return table.concat(lines, "\n")
         end
 
-        local play_query = q:match("^включи аудиокнигу%s+(.+)$") or q:match("^слушай аудиокнигу%s+(.+)$")
         if play_query and play_query ~= "" then
             local book, book_err = resolve_book_query(play_query)
             if not book then return book_err end
@@ -349,7 +413,7 @@ return {
         end
         local seek_delta = parse_seek_command(q)
         if seek_delta and (current_book ~= nil or q:find("книг", 1, true) ~= nil) then
-            local msg, err = seek_current(seek_delta)
+            local msg, err = seek_current(seek_delta, speaker_id ~= nil)
             return msg or err
         end
         if q == "пауза" then
@@ -629,15 +693,18 @@ return {
     tools = {
         {
             name = "audiobooks_search",
-            description = "Search Aknigi24, Knigavuhe, and Akniga.me for complete audiobooks playable in the player. Restricted or incomplete versions are excluded. Results include source, author, and reader where available. If multiple reader variants are found, ask the user which reader they prefer before playback. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
+            description = "Search Aknigi24, Knigavuhe, and Akniga.me for complete audiobooks playable in the player. Restricted or incomplete versions are excluded. Results include source, author, and reader where available. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation; if the note says the voice is unknown or gives no name, do not call this tool. If multiple reader variants are found, ask which reader the user prefers. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. If play_music reports startup is still being checked, call audiobooks_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
             parameters = {
                 type = "object",
                 properties = {
-                    query = { type = "string", description = "Название книги" }
+                    query = { type = "string", description = "Название книги" },
+                    profile_name = { type = "string", description = "Точное имя профиля из текущего контекста распознанного голоса; если голос не распознан, не заполнять." }
                 },
-                required = { "query" }
+                required = { "query", "profile_name" }
             },
             handler = function(args)
+                local scope = profile_scope_for_tool(args)
+                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 local query = type(args) == "table" and tostring(args.query or "") or ""
                 if query == "" then return "Укажите название." end
                 local results, err = search_books(query)
@@ -651,11 +718,51 @@ return {
             end
         },
         {
+            name = "audiobooks_playback_status",
+            description = "Check whether the most recent audiobook start or voice-requested seek was confirmed by the player. After play_music or music_control returns the plugin message that playback is still being checked, call this tool. If it says the player is still buffering, wait briefly and call again; do not repeat the playback or seek command. Tell the user playback started or the seek completed only after this tool returns confirmation. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation.",
+            parameters = {
+                type = "object",
+                properties = {
+                    profile_name = { type = "string", description = "Точное имя профиля из текущего контекста распознанного голоса; если голос не распознан, не заполнять." }
+                },
+                required = { "profile_name" }
+            },
+            handler = function(args)
+                local scope = profile_scope_for_tool(args)
+                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
+                return pending_playback_status(scope)
+            end
+        },
+        {
+            name = "audiobooks_saved_books",
+            description = "Use this tool whenever the user asks which audiobooks they are reading/listening to or what books are saved. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation. If the current voice recognition note says the speaker is unknown or gives no name, do not call this tool. Use only records returned by this tool.",
+            parameters = {
+                type = "object",
+                properties = {
+                    profile_name = { type = "string", description = "Required. Exact current speaker name stated by the core's voice recognition note; do not use a name from conversation history." }
+                },
+                required = { "profile_name" }
+            },
+            handler = function(args)
+                local scope = profile_scope_for_tool(args)
+                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
+                return positions_text(scope)
+            end
+        },
+        {
             name = "audiobooks_now_playing",
-            description = "List the audiobook currently playing or paused, including book title, author, reader, source, current part, and position. Use this to answer which book or books the user is listening to now.",
-            parameters = { type = "object", properties = {} },
-            handler = function()
-                return now_playing_text()
+            description = "Report only the audiobook playing for the current profile. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation. If the current voice recognition note says the speaker is unknown or gives no name, do not call this tool. For saved reading history, call audiobooks_saved_books.",
+            parameters = {
+                type = "object",
+                properties = {
+                    profile_name = { type = "string", description = "Required. Exact current speaker name stated by the core's voice recognition note; do not use a name from conversation history." }
+                },
+                required = { "profile_name" }
+            },
+            handler = function(args)
+                local scope = profile_scope_for_tool(args)
+                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
+                return now_playing_text(scope)
             end
         },
 
@@ -665,6 +772,18 @@ return {
         req = type(req) == "table" and req or {}
         local op = tostring(req.op or "state")
         local args = type(req.args) == "table" and req.args or {}
+        local speaker_id
+
+        if type(args.speaker) == "table" then
+            speaker_id = set_active_speaker({ speaker = args.speaker })
+            if speaker_id then dialog_speaker_id = speaker_id end
+        elseif current_book and (op == "pause" or op == "resume" or op == "stop" or op == "seek" or op == "next" or op == "prev") then
+            -- Кнопки плеера могут прийти без голоса; для них сохраняем владельца текущей книги.
+            active_speaker_id = scope_user_id(book_scope(current_book))
+        else
+            -- Продолжающий вызов в том же диалоге использует профиль, подтверждённый предыдущим инструментом.
+            active_speaker_id = valid_speaker_id(dialog_speaker_id) and dialog_speaker_id or nil
+        end
 
         local function state()
             local audio, owned = read_audio_state()
@@ -704,7 +823,7 @@ return {
                 source = "audiobooks-snr93",
                 source_name = "Аудиокниги SNR93",
                 active = current_book ~= nil,
-                playing = owned and not current_book.finished and audio.ended ~= true or false,
+                playing = owned and not current_book.finished and audio.playing == true or false,
                 paused = current_book ~= nil and is_paused,
                 ended = current_book ~= nil and (current_book.finished == true or (owned and audio.ended == true)) or false,
                 can_next = current_book ~= nil and not current_book.finished and adjacent_chapter(current_book, current_book.chapter, 1) ~= nil or false,
@@ -732,6 +851,14 @@ return {
                 time_label = string.format("%d:%02d", math.floor(position / 60), position % 60)
             end
             return "Остановились на главе " .. tostring(chapter) .. ", " .. time_label
+        end
+
+        if op == "play" and not speaker_id and #known_speakers() > 0 then
+            close_active_dialog()
+            return {
+                error = "Я не узнал вас по голосу. Попробуйте ещё раз.",
+                state = state()
+            }
         end
 
         local function book_items_for_scope(scope)
@@ -808,7 +935,7 @@ return {
             local is_abs = args.abs == true
             if delta ~= nil and not is_abs then
                 if math.abs(delta) > 100000 then delta = delta / 1000 end
-                local msg, err = seek_current(delta)
+                local msg, err = seek_current(delta, speaker_id ~= nil)
                 if err then return { error = err, state = state() } end
                 return { state = state(), value = msg }
             end
@@ -827,7 +954,7 @@ return {
                 set_position(current_book, current_book.chapter, target_sec)
                 return { state = state(), value = true }
             end
-            local msg, err = play_chapter(current_book, current_book.chapter, target_sec)
+            local msg, err = play_chapter(current_book, current_book.chapter, target_sec, false, false, speaker_id ~= nil)
             if err then return { error = err, state = state() } end
             current_book.pos = target_sec
             return { state = state(), value = msg }
@@ -1115,7 +1242,7 @@ return {
             book.speaker_scope_bound = true
             local msg, play_err = start_book(book, true, scope, true)
             if play_err then
-                audiobook_playlist_queue = nil
+                if not is_playback_pending_error(play_err) then audiobook_playlist_queue = nil end
                 return { error = play_err, state = state() }
             end
             return { value = msg, state = state() }

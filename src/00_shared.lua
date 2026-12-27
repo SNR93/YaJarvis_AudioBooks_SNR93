@@ -15,12 +15,14 @@ local MAX_AKNIGAME_RESULTS = 10
 local dev = false
 
 local current_book = nil
+local pending_playback = nil
 local audiobook_playlist_queue = nil
 local is_paused = false
 local watch_timer_id = nil
 local advancing = false
 local last_save_at = 0
 local active_speaker_id = nil
+local dialog_speaker_id = nil
 
 local function dev_log(msg)
     if not dev then return end
@@ -28,6 +30,12 @@ local function dev_log(msg)
         pcall(jarvis.log, "[audiobooks] " .. tostring(msg))
     else
         print("[audiobooks] " .. tostring(msg))
+    end
+end
+
+local function close_active_dialog()
+    if jarvis and jarvis.dialog and type(jarvis.dialog.close) == "function" then
+        pcall(jarvis.dialog.close)
     end
 end
 
@@ -118,10 +126,23 @@ local function known_speakers()
     return speakers
 end
 
+local function speaker_id_by_name(value)
+    local name = norm_cmd(trim(value))
+    if name == "" then return nil end
+    local matched_id = nil
+    for _, speaker in ipairs(known_speakers()) do
+        if norm_cmd(speaker.name) == name then
+            if matched_id and matched_id ~= speaker.id then return nil end
+            matched_id = speaker.id
+        end
+    end
+    return matched_id
+end
+
 local function set_active_speaker(ctx)
     local speaker = type(ctx) == "table" and ctx.speaker or nil
-    -- Неизвестное или неоднозначное совпадение не должно попасть в чужую историю.
-    if type(speaker) ~= "table" or speaker.confident == false then
+    -- Ядро передаёт лучшего кандидата и при confident=false. Если кандидата нет, голос не распознан.
+    if type(speaker) ~= "table" then
         active_speaker_id = nil
         return nil
     end

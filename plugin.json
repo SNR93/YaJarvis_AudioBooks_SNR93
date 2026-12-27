@@ -1,7 +1,7 @@
 {
     "id":  "audiobooks-snr93",
     "name":  "Аудиокниги SNR93",
-    "version": "1.10.1",
+    "version":  "1.10.18",
     "description":  "Аудиокниги с Aknigi24, Knigavuhe и Akniga.me: выбор источников и исполнителя, главы и перемотка.",
     "author":  "SNR93",
     "kind":  "lua",
@@ -10,15 +10,11 @@
     "category":  "media",
     "icon":  "book",
     "actions":  [
-                     {
-                         "id":  "manage-books",
-                         "label":  "Профили и их книги"
-                      },
-                      {
-                          "id":  "migrate-shared-history",
-                          "label":  "Перенести общую историю к профилю"
-                     }
-                 ],
+                    {
+                        "id":  "manage-books",
+                        "label":  "Профили и их книги"
+                    }
+                ],
     "provides":  [
                      "tools",
                      "commands",
@@ -30,6 +26,7 @@
                         "network",
                         "storage",
                         "timers",
+                        "events",
                         "dialog"
                     ],
     "network_allow":  [
@@ -41,27 +38,27 @@
                           "*.akniga.me"
                       ],
     "settings":  [
-                      {
-                          "key":  "source_aknigi24_enabled",
-                          "label":  "Использовать Aknigi24",
-                          "type":  "bool",
-                          "default":  true,
-                          "hint":  "Если выключить, поиск и воспроизведение с Aknigi24 будут отключены."
-                      },
-                      {
-                          "key":  "source_knigavuhe_enabled",
-                          "label":  "Использовать Knigavuhe",
-                          "type":  "bool",
-                          "default":  true,
-                          "hint":  "Если выключить, поиск и воспроизведение с Knigavuhe будут отключены."
-                      },
-                      {
-                          "key":  "source_aknigame_enabled",
-                          "label":  "Использовать Akniga.me",
-                          "type":  "bool",
-                          "default":  true,
-                          "hint":  "Если выключить, поиск и воспроизведение с Akniga.me будут отключены."
-                      }
-                  ],
+                     {
+                         "key":  "source_aknigi24_enabled",
+                         "label":  "Использовать Aknigi24",
+                         "type":  "bool",
+                         "default":  true,
+                         "hint":  "Если выключить, поиск и воспроизведение с Aknigi24 будут отключены."
+                     },
+                     {
+                         "key":  "source_knigavuhe_enabled",
+                         "label":  "Использовать Knigavuhe",
+                         "type":  "bool",
+                         "default":  true,
+                         "hint":  "Если выключить, поиск и воспроизведение с Knigavuhe будут отключены."
+                     },
+                     {
+                         "key":  "source_aknigame_enabled",
+                         "label":  "Использовать Akniga.me",
+                         "type":  "bool",
+                         "default":  true,
+                         "hint":  "Если выключить, поиск и воспроизведение с Akniga.me будут отключены."
+                     }
+                 ],
     "min_core":  "0.11.6"
 }
