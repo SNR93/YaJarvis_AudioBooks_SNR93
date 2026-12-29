@@ -461,6 +461,27 @@ local function fetch_aknigame_page(path)
     return fetch_site(AKNIGAME_BASE, path)
 end
 
+local function fetch_site_async(base, path, callback)
+    local url = path:match("^https?://") and path or (base .. path)
+    local headers = {
+        ["Accept"] = "text/html,application/xhtml+xml,application/json",
+        ["Accept-Language"] = "ru-RU,ru;q=0.9",
+        ["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+    }
+    local ok, err = pcall(jarvis.fetch_async, url, {
+        method = "GET",
+        timeout_ms = 12000,
+        headers = headers
+    }, function(resp)
+        if type(resp) ~= "table" or not resp.ok then
+            callback(nil, type(resp) == "table" and (resp.error or ("HTTP " .. tostring(resp.status))) or "Ошибка сети")
+            return
+        end
+        callback(tostring(resp.body or ""), nil)
+    end)
+    if not ok then callback(nil, "Ошибка сети: " .. tostring(err)) end
+end
+
 -- ===== Парсинг =====
 
 local html_entities = {
@@ -1775,8 +1796,29 @@ local function now_playing_text(scope)
         (current_book.last_error and current_book.last_error ~= "" and (" Ошибка потока: " .. current_book.last_error .. ".") or "")
 end
 
-local function profile_scope_for_tool(args)
+local function profile_scope_for_tool(args, ctx)
     if #known_speakers() == 0 then return SHARED_SCOPE end
+    local recognized = type(ctx) == "table" and type(ctx.speaker) == "table" and ctx.speaker or nil
+    if recognized then
+        local speaker_id = valid_speaker_id(recognized.id)
+        local configured = false
+        for _, speaker in ipairs(known_speakers()) do
+            if speaker.id == speaker_id then configured = true break end
+        end
+        if configured then
+            dialog_speaker_id = speaker_id
+            active_speaker_id = speaker_id
+            return speaker_id
+        end
+        close_active_dialog()
+        return nil
+    end
+    -- Межплагинный контекст не содержит голос собеседника и не должен брать
+    -- профиль из прежнего диалога или из аргументов инструмента.
+    if ctx ~= nil then
+        close_active_dialog()
+        return nil
+    end
     local name = type(args) == "table" and args.profile_name or nil
     local speaker_id = speaker_id_by_name(name)
     if speaker_id then
@@ -1870,6 +1912,121 @@ local function search_books(query)
     end
     if #results == 0 then return nil, "Ничего не найдено ни на Aknigi24, ни на Knigavuhe, ни на Akniga.me." end
     return results, nil
+end
+
+local async_search_jobs = {}
+local ASYNC_SEARCH_TTL_MS = 120000
+local ASYNC_SEARCH_MAX_JOBS = 4
+
+local function async_aknigame_results(body)
+    local ok, data = pcall(jarvis.json.decode, body)
+    if not ok or type(data) ~= "table" then
+        local page = body:match('data%-page="(.-)"') or body:match("data%-page='(.-)'")
+        if not page then return {} end
+        ok, data = pcall(jarvis.json.decode, decode_html_entities(page))
+        if not ok or type(data) ~= "table" then return {} end
+    end
+    local props = type(data.props) == "table" and data.props or data
+    local source_items = aknigame_items(props.result_albums or props.results or {})
+    local results, seen = {}, {}
+    for _, item in ipairs(source_items) do
+        local result = aknigame_search_result(item)
+        if result then
+            local key = result.bookId .. ":" .. norm_cmd(result.reader)
+            if not seen[key] then
+                seen[key] = true
+                results[#results + 1] = result
+            end
+            if #results >= MAX_AKNIGAME_RESULTS then break end
+        end
+    end
+    return results
+end
+
+local function start_async_book_search(query, scope)
+    local key = tostring(scope) .. "\0" .. norm_cmd(query)
+    local now = jarvis.now()
+    for old_key, old_job in pairs(async_search_jobs) do
+        if now - old_job.started_at > ASYNC_SEARCH_TTL_MS then async_search_jobs[old_key] = nil end
+    end
+    local job = async_search_jobs[key]
+    if job then
+        if not job.complete then return nil, "pending" end
+        async_search_jobs[key] = nil
+        local results = {}
+        for _, item in ipairs(job.aknigi or {}) do results[#results + 1] = item end
+        local restricted_knig_count = 0
+        for i, item in ipairs(job.knig or {}) do
+            if i > MAX_KNIG_RESULTS then break end
+            local book, _, availability = fetch_knig_book_by_id(item.bookId, item.slug)
+            if book then
+                results[#results + 1] = book
+            elseif availability == "restricted" then
+                restricted_knig_count = restricted_knig_count + 1
+            else
+                results[#results + 1] = item
+            end
+        end
+        for i, item in ipairs(job.aknigame or {}) do
+            if i > MAX_AKNIGAME_RESULTS then break end
+            results[#results + 1] = item
+        end
+        if #results == 0 and restricted_knig_count > 0 then
+            return nil, "Найденные книги Knigavuhe недоступны для бесплатного воспроизведения в плеере."
+        end
+        if #results == 0 then
+            return nil, "Ничего не найдено ни на Aknigi24, ни на Knigavuhe, ни на Akniga.me."
+        end
+        return results
+    end
+
+    local enabled = {
+        aknigi24 = source_enabled("aknigi24"),
+        knigavuhe = source_enabled("knigavuhe"),
+        aknigame = source_enabled("aknigame")
+    }
+    local pending = 0
+    for _, is_enabled in pairs(enabled) do if is_enabled then pending = pending + 1 end end
+    if pending == 0 then return nil, "Все источники аудиокниг выключены в настройках плагина." end
+    local count = 0
+    for _ in pairs(async_search_jobs) do count = count + 1 end
+    if count >= ASYNC_SEARCH_MAX_JOBS then
+        return nil, "Уже выполняется несколько поисков. Повторите запрос чуть позже."
+    end
+
+    job = { started_at = now, pending = pending, complete = false }
+    async_search_jobs[key] = job
+    local function finish(provider, body, err)
+        if provider == "aknigi24" then
+            local items = body and parse_search_results(body) or {}
+            for _, item in ipairs(items) do item.provider = "aknigi24" end
+            job.aknigi = items
+        elseif provider == "knigavuhe" then
+            job.knig = body and parse_knig_search_results(body) or {}
+        elseif provider == "aknigame" then
+            job.aknigame = body and async_aknigame_results(body) or {}
+        end
+        job.errors = job.errors or {}
+        if err then job.errors[provider] = tostring(err) end
+        job.pending = job.pending - 1
+        job.complete = job.pending == 0
+    end
+    if enabled.aknigi24 then
+        fetch_site_async(BASE, "/search?q=" .. jarvis.urlencode(query), function(body, err)
+            finish("aknigi24", body, err)
+        end)
+    end
+    if enabled.knigavuhe then
+        fetch_site_async(KNIG_BASE, "/search/?q=" .. jarvis.urlencode(query), function(body, err)
+            finish("knigavuhe", body, err)
+        end)
+    end
+    if enabled.aknigame then
+        fetch_site_async(AKNIGAME_BASE, "/search?q=" .. jarvis.urlencode(query) .. "&type=books&page=1", function(body, err)
+            finish("aknigame", body, err)
+        end)
+    end
+    return nil, "pending"
 end
 
 local function search_relevance(query, item)
@@ -2047,7 +2204,47 @@ local function positions_text(scope)
         table.concat(lines, "\n")
 end
 
+local SUPPORT_INFO_TEXT = "🤘 Нравится плагин? Подкинь рыжебородому разрабу на чай и новые идеи! Даже небольшая поддержка помогает развитию проекта!\n\n🧡 Поддержать разработчика на Boosty: https://boosty.to/snr93/donate"
+
 return {
+    page_render = function()
+        local profile_rows = {}
+        local function book_count_label(count)
+            local last_two = count % 100
+            local last = count % 10
+            local noun = "книг"
+            if last_two < 11 or last_two > 14 then
+                if last == 1 then noun = "книга"
+                elseif last >= 2 and last <= 4 then noun = "книги" end
+            end
+            return tostring(count) .. " " .. noun
+        end
+        for _, speaker in ipairs(known_speakers()) do
+            local positions = prune_positions(speaker.id)
+            local count = 0
+            for _, record in pairs(positions) do
+                if type(record) == "table" and trim(record.title) ~= "" then
+                    count = count + 1
+                end
+            end
+            profile_rows[#profile_rows + 1] = scope_label(speaker.id) .. " — " .. book_count_label(count)
+        end
+        local profile_summary = #profile_rows == 0
+            and "Пока нет обнаруженных профилей. Профили появятся после распознавания голоса."
+            or table.concat(profile_rows, "\n")
+        return {
+            fields = {
+                support_info = {
+                    value = SUPPORT_INFO_TEXT
+                },
+                profile_summary = {
+                    value = profile_summary,
+                    hint = "Профили и число книг обновляются автоматически."
+                }
+            }
+        }
+    end,
+
     init = function()
         pcall(jarvis.store.set, LEGACY_COOKIE_KEY, nil)
         prune_positions()
@@ -2283,17 +2480,39 @@ return {
 
             local function owner_prompt()
                 local options = {}
+                local function display_name(value)
+                    value = trim(value)
+                    local length = utf8.len(value)
+                    if length and length > 42 then
+                        local end_pos = utf8.offset(value, 42)
+                        if end_pos then value = value:sub(1, end_pos - 1) .. "…" end
+                    end
+                    return value
+                end
+                local function count_label(count)
+                    local last_two = count % 100
+                    local last = count % 10
+                    local noun = "книг"
+                    if last_two < 11 or last_two > 14 then
+                        if last == 1 then noun = "книга"
+                        elseif last >= 2 and last <= 4 then noun = "книги" end
+                    end
+                    return tostring(count) .. " " .. noun
+                end
+                local function add_owner(scope, name)
+                    local _, records = sorted_records(scope)
+                    local count = #records
+                    local label = display_name(name) .. " — " .. count_label(count)
+                    if #options < 100 then
+                        options[#options + 1] = { value = "owner:" .. scope_token(scope), label = label }
+                    end
+                end
                 local shared_positions = prune_positions(SHARED_SCOPE)
                 if next(shared_positions) ~= nil then
-                    local _, records = sorted_records(SHARED_SCOPE)
-                    options[#options + 1] = { value = "owner:shared", label = "Без профиля — " .. tostring(#records) .. " книг" }
+                    add_owner(SHARED_SCOPE, "Без профиля")
                 end
                 for _, speaker in ipairs(known_speakers()) do
-                    local _, records = sorted_records(speaker.id)
-                    options[#options + 1] = {
-                        value = "owner:" .. speaker.id,
-                        label = scope_label(speaker.id) .. " — " .. tostring(#records) .. " книг"
-                    }
+                    add_owner(speaker.id, scope_label(speaker.id))
                 end
                 if #options == 0 then return { message = "Профили голосов ещё не распознаны, отслеживаемых книг нет." } end
                 return {
@@ -2445,21 +2664,21 @@ return {
     tools = {
         {
             name = "audiobooks_search",
-            description = "Search Aknigi24, Knigavuhe, and Akniga.me for complete audiobooks playable in the player. Restricted or incomplete versions are excluded. Results include source, author, and reader where available. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation; if the note says the voice is unknown or gives no name, do not call this tool. If multiple reader variants are found, ask which reader the user prefers. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. If play_music reports startup is still being checked, call audiobooks_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
+            description = "Search Aknigi24, Knigavuhe, and Akniga.me for complete audiobooks playable in the player. Restricted or incomplete versions are excluded. The core supplies the recognized speaker context; do not infer a profile from conversation history. If the result says the search is still running, call this tool again with the same query. Results include source, author, and reader where available. If multiple reader variants are found, ask which reader the user prefers. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. If play_music reports startup is still being checked, call audiobooks_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
             parameters = {
                 type = "object",
                 properties = {
-                    query = { type = "string", description = "Название книги" },
-                    profile_name = { type = "string", description = "Точное имя профиля из текущего контекста распознанного голоса; если голос не распознан, не заполнять." }
+                    query = { type = "string", description = "Название книги" }
                 },
-                required = { "query", "profile_name" }
+                required = { "query" }
             },
-            handler = function(args)
-                local scope = profile_scope_for_tool(args)
+            handler = function(args, ctx)
+                local scope = profile_scope_for_tool(args, ctx)
                 if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 local query = type(args) == "table" and tostring(args.query or "") or ""
                 if query == "" then return "Укажите название." end
-                local results, err = search_books(query)
+                local results, err = start_async_book_search(query, scope)
+                if err == "pending" then return "Поиск ещё выполняется. Повторите вызов с тем же названием через короткое время." end
                 if not results then return err end
                 local lines = { "Нашёл:" }
                 for i = 1, math.min(#results, MAX_SEARCH_RESULTS + MAX_KNIG_RESULTS + MAX_AKNIGAME_RESULTS) do
@@ -2471,48 +2690,39 @@ return {
         },
         {
             name = "audiobooks_playback_status",
-            description = "Check whether the most recent audiobook start or voice-requested seek was confirmed by the player. After play_music or music_control returns the plugin message that playback is still being checked, call this tool. If it says the player is still buffering, wait briefly and call again; do not repeat the playback or seek command. Tell the user playback started or the seek completed only after this tool returns confirmation. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation.",
+            description = "Check whether the most recent audiobook start or voice-requested seek was confirmed by the player. After play_music or music_control returns the plugin message that playback is still being checked, call this tool. If it says the player is still buffering, wait briefly and call again; do not repeat the playback or seek command. Tell the user playback started or the seek completed only after this tool returns confirmation. The core supplies the recognized speaker context; do not infer a profile from conversation history.",
             parameters = {
                 type = "object",
-                properties = {
-                    profile_name = { type = "string", description = "Точное имя профиля из текущего контекста распознанного голоса; если голос не распознан, не заполнять." }
-                },
-                required = { "profile_name" }
+                properties = {}
             },
-            handler = function(args)
-                local scope = profile_scope_for_tool(args)
+            handler = function(args, ctx)
+                local scope = profile_scope_for_tool(args, ctx)
                 if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 return pending_playback_status(scope)
             end
         },
         {
             name = "audiobooks_saved_books",
-            description = "Use this tool whenever the user asks which audiobooks they are reading/listening to or what books are saved. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation. If the current voice recognition note says the speaker is unknown or gives no name, do not call this tool. Use only records returned by this tool.",
+            description = "Use this tool whenever the user asks which audiobooks they are reading/listening to or what books are saved. The core supplies the recognized speaker context; do not infer a profile from conversation history. Use only records returned by this tool.",
             parameters = {
                 type = "object",
-                properties = {
-                    profile_name = { type = "string", description = "Required. Exact current speaker name stated by the core's voice recognition note; do not use a name from conversation history." }
-                },
-                required = { "profile_name" }
+                properties = {}
             },
-            handler = function(args)
-                local scope = profile_scope_for_tool(args)
+            handler = function(args, ctx)
+                local scope = profile_scope_for_tool(args, ctx)
                 if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 return positions_text(scope)
             end
         },
         {
             name = "audiobooks_now_playing",
-            description = "Report only the audiobook playing for the current profile. profile_name is required: copy the exact current speaker name stated by the core's voice recognition note, including when its confidence flag is false. Never infer a name from earlier conversation. If the current voice recognition note says the speaker is unknown or gives no name, do not call this tool. For saved reading history, call audiobooks_saved_books.",
+            description = "Report only the audiobook playing for the current profile. The core supplies the recognized speaker context; do not infer a profile from conversation history. For saved reading history, call audiobooks_saved_books.",
             parameters = {
                 type = "object",
-                properties = {
-                    profile_name = { type = "string", description = "Required. Exact current speaker name stated by the core's voice recognition note; do not use a name from conversation history." }
-                },
-                required = { "profile_name" }
+                properties = {}
             },
-            handler = function(args)
-                local scope = profile_scope_for_tool(args)
+            handler = function(args, ctx)
+                local scope = profile_scope_for_tool(args, ctx)
                 if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 return now_playing_text(scope)
             end

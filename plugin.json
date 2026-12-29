@@ -1,7 +1,7 @@
 {
     "id":  "audiobooks-snr93",
     "name":  "Аудиокниги SNR93",
-    "version":  "1.10.21",
+    "version":  "1.10.25",
     "description":  "Аудиокниги с Aknigi24, Knigavuhe и Akniga.me: выбор источников и исполнителя, главы и перемотка.",
     "author":  "SNR93",
     "kind":  "lua",
@@ -9,6 +9,7 @@
     "api":  1,
     "category":  "media",
     "icon":  "book",
+    "live_page":  true,
     "actions":  [
                     {
                         "id":  "manage-books",
@@ -38,6 +39,18 @@
                           "*.akniga.me"
                       ],
     "settings":  [
+                    {
+                        "key":  "support_info",
+                        "label":  "Поддержка разработчика",
+                        "type":  "textarea",
+                        "default":  "🤘 Нравится плагин? Подкинь рыжебородому разрабу на чай и новые идеи! Даже небольшая поддержка помогает развитию проекта!\n\n🧡 Поддержать разработчика на Boosty: https://boosty.to/snr93/donate"
+                    },
+                    {
+                        "key":  "profile_summary",
+                        "label":  "Профили и книги",
+                        "type":  "textarea",
+                        "default":  ""
+                    },
                      {
                          "key":  "source_aknigi24_enabled",
                          "label":  "Использовать Aknigi24",
@@ -57,8 +70,8 @@
                          "label":  "Использовать Akniga.me",
                          "type":  "bool",
                          "default":  true,
-                         "hint":  "Если выключить, поиск и воспроизведение с Akniga.me будут отключены.\n\n🤘 Нравится плагин? Подкинь рыжебородому разрабу на чай и новые идеи. Даже небольшая поддержка помогает развитию проекта!\n\n🧡 Поддержать разработчика на Boosty: https://boosty.to/snr93/donate?utm_source=chatgpt.com"
+                         "hint":  "Если выключить, поиск и воспроизведение с Akniga.me будут отключены."
                      }
                  ],
-    "min_core":  "0.11.6"
+    "min_core":  "0.11.9"
 }
