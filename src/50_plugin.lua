@@ -300,9 +300,9 @@ local function sort_search_results(query, results)
 end
 
 local function candidate_token(item)
-    if item.provider == "knigavuhe" then return "knigavuhe:" .. tostring(item.bookId) end
-    if item.provider == "aknigame" then return "aknigame:" .. tostring(item.bookId) .. ":" .. tostring(item.slug) end
-    return "aknigi24:" .. tostring(item.slug)
+    if item.provider == "knigavuhe" then return "audiobooks-candidate:knigavuhe:" .. tostring(item.bookId) end
+    if item.provider == "aknigame" then return "audiobooks-candidate:aknigame:" .. tostring(item.bookId) .. ":" .. tostring(item.slug) end
+    return "audiobooks-candidate:aknigi24:" .. tostring(item.slug)
 end
 
 local function fetch_candidate_book(item)
@@ -329,20 +329,17 @@ local function describe_candidate(item)
 end
 
 local function resolve_book_query(query)
-    local knig_id = query:match("^knigavuhe:(%d+)$")
-    if knig_id then
-        if not source_enabled("knigavuhe") then return nil, "Источник Knigavuhe выключен в настройках плагина." end
-        return fetch_knig_book_by_id(knig_id)
-    end
-    local aknigi_slug = query:match("^aknigi24:([%w%-]+)$")
-    if aknigi_slug then
-        if not source_enabled("aknigi24") then return nil, "Источник Aknigi24 выключен в настройках плагина." end
-        return fetch_book(aknigi_slug)
-    end
-    local aknigame_id, aknigame_slug = query:match("^aknigame:(%d+):([%w%-_]+)$")
-    if aknigame_id then
-        if not source_enabled("aknigame") then return nil, "Источник Akniga.me выключен в настройках плагина." end
-        return fetch_aknigame_book_by_id(aknigame_id, aknigame_slug)
+    local candidate_provider, candidate_id, candidate_slug = query:match("^audiobooks%-dev%-candidate:(aknigame):(%d+):([%w%-_]+)$")
+    if not candidate_provider then candidate_provider, candidate_id = query:match("^audiobooks%-dev%-candidate:(knigavuhe):(%d+)$") end
+    if not candidate_provider then candidate_provider, candidate_id = query:match("^audiobooks%-dev%-candidate:(aknigi24):([%w%-]+)$") end
+    if candidate_provider then
+        if not source_enabled(candidate_provider) then
+            return nil, "Источник " .. source_label(candidate_provider) .. " выключен в настройках плагина."
+        end
+        if candidate_provider == "knigavuhe" then return fetch_knig_book_by_id(candidate_id) end
+        if candidate_provider == "aknigame" then return fetch_aknigame_book_by_id(candidate_id, candidate_slug) end
+        if candidate_provider == "aknigi24" then return fetch_book(candidate_id) end
+        return nil, "Неизвестный источник аудиокниги."
     end
 
     local results, err = search_books(query)
@@ -528,24 +525,33 @@ return {
         local speaker_id = set_active_speaker(ctx)
         local q = normalize_text(text)
         local saved_books_query = q:gsub("[?!.]+$", "")
-        local is_saved_books_query = saved_books_query == "какие книги я сейчас читаю"
-            or saved_books_query == "какие книги сейчас читаю"
-            or saved_books_query == "какие книги я читаю"
-            or saved_books_query == "какие книги читаю"
-            or saved_books_query == "какие книги я слушаю"
+        local has_audiobook_term = q:find("аудиокниг", 1, true) ~= nil
+        local is_saved_books_query = has_audiobook_term and (
+            saved_books_query == "какие аудиокниги я сейчас читаю"
+            or saved_books_query == "какие аудиокниги сейчас читаю"
             or saved_books_query == "какие аудиокниги я слушаю"
-            or saved_books_query == "что я сейчас читаю"
-            or saved_books_query == "список сохранённых книг"
-            or saved_books_query == "список сохраненных книг"
-            or saved_books_query == "покажи сохранённые книги"
-            or saved_books_query == "покажи сохраненные книги"
-        local search_query = q:match("^найди аудиокнигу%s+(.+)$") or q:match("^поиск аудиокниги%s+(.+)$")
-        local play_query = q:match("^включи аудиокнигу%s+(.+)$") or q:match("^слушай аудиокнигу%s+(.+)$")
-        local is_audiobook_command = is_saved_books_query or q == "найди аудиокнигу" or search_query ~= nil or play_query ~= nil
-            or q == "следующая глава" or q == "следующая" or q == "предыдущая глава" or q == "предыдущая"
+            or saved_books_query == "какие аудиокниги слушаю"
+            or saved_books_query == "список сохранённых аудиокниг"
+            or saved_books_query == "список сохраненных аудиокниг"
+            or saved_books_query == "покажи сохранённые аудиокниги"
+            or saved_books_query == "покажи сохраненные аудиокниги"
+        )
+        local search_query = q:match("^найди%s+аудиокниг[^%s]*%s+(.+)$")
+            or q:match("^найди%s+мне%s+аудиокниг[^%s]*%s+(.+)$")
+            or q:match("^поиск%s+аудиокниг[^%s]*%s+(.+)$")
+        local play_query = q:match("^включи%s+аудиокниг[^%s]*%s+(.+)$")
+            or q:match("^включи%s+мне%s+аудиокниг[^%s]*%s+(.+)$")
+            or q:match("^слушай%s+аудиокниг[^%s]*%s+(.+)$")
+        local asks_for_book_control = current_book ~= nil and current_book.finished ~= true and (
+            q == "следующая глава" or q == "следующая" or q == "предыдущая глава" or q == "предыдущая"
             or parse_seek_command(q) ~= nil or q == "пауза" or q == "стоп" or q == "останови"
             or q == "остановить" or q == "продолжить" or q == "продолжи" or q == "играй"
-            or q == "где я остановился" or q == "что играет" or q == "останови аудиокнигу"
+            or q == "где я остановился" or q == "что играет"
+        )
+        local asks_for_search = q:match("^найди%s+аудиокниг[^%s]*$") ~= nil
+            or q:match("^найди%s+мне%s+аудиокниг[^%s]*$") ~= nil
+        local is_audiobook_command = is_saved_books_query or asks_for_search or search_query ~= nil or play_query ~= nil
+            or has_audiobook_term or asks_for_book_control
 
         if not speaker_id and #known_speakers() > 0 and is_audiobook_command then
             close_active_dialog()
@@ -556,7 +562,7 @@ return {
             return positions_text()
         end
 
-        if q == "найди аудиокнигу" then
+        if asks_for_search then
             return "Назовите книгу: скажите «найди аудиокнигу <название>»."
         end
 
@@ -891,19 +897,22 @@ return {
     tools = {
         {
             name = "audiobooks_search",
-            description = "Search Aknigi24, Knigavuhe, and Akniga.me for complete audiobooks playable in the player. Restricted or incomplete versions are excluded. The core supplies the recognized speaker context; do not infer a profile from conversation history. If the result says the search is still running, call this tool again with the same query. Results include source, author, and reader where available. If multiple reader variants are found, ask which reader the user prefers. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. If play_music reports startup is still being checked, call audiobooks_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
+            description = "Call this tool only when the user's latest request explicitly contains the Russian word аудиокнига in any case (аудиокнигу, аудиокнигой, аудиокниге, аудиокниги, аудиокнигами, аудиокнигах). Never call it for a song, artist, genre, playlist, or a request that only says книга/книгу. Keep the explicit word аудиокнига in query. Search Aknigi24, Knigavuhe, and Akniga.me for complete playable audiobooks. Restricted or incomplete versions are excluded. The core supplies the recognized speaker context; do not infer a profile from conversation history. If the result says the search is still running, call this tool again with the same query. Results include source, author, and reader where available. If multiple reader variants are found, ask which reader the user prefers. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. If play_music reports startup is still being checked, call audiobooks_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
             parameters = {
                 type = "object",
                 properties = {
-                    query = { type = "string", description = "Название книги" }
+                    query = { type = "string", description = "Запрос со словом «аудиокнига» в любой форме, например «аудиокнигу Дюна»" }
                 },
                 required = { "query" }
             },
             handler = function(args, ctx)
-                local scope = profile_scope_for_tool(args, ctx)
-                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 local query = type(args) == "table" and tostring(args.query or "") or ""
                 if query == "" then return "Укажите название." end
+                if not normalize_text(query):find("аудиокниг", 1, true) then
+                    return "Для поиска аудиокниг запрос должен содержать слово «аудиокнига» в любой форме."
+                end
+                local scope = profile_scope_for_tool(args, ctx)
+                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
                 local results, err = start_async_book_search(query, scope)
                 if err == "pending" then return "Поиск ещё выполняется. Повторите вызов с тем же названием через короткое время." end
                 if not results then return err end
@@ -930,7 +939,7 @@ return {
         },
         {
             name = "audiobooks_saved_books",
-            description = "Use this tool whenever the user asks which audiobooks they are reading/listening to or what books are saved. The core supplies the recognized speaker context; do not infer a profile from conversation history. Use only records returned by this tool.",
+            description = "Use only when the user's latest request explicitly says аудиокнига in any Russian case and asks which audiobooks are saved or in progress. Never use for generic requests about books, songs, artists, genres, playlists, or music. The core supplies the recognized speaker context; do not infer a profile from conversation history. Use only records returned by this tool.",
             parameters = {
                 type = "object",
                 properties = {}
@@ -943,7 +952,7 @@ return {
         },
         {
             name = "audiobooks_now_playing",
-            description = "Report only the audiobook playing for the current profile. The core supplies the recognized speaker context; do not infer a profile from conversation history. For saved reading history, call audiobooks_saved_books.",
+            description = "Use only when the user's latest request explicitly says аудиокнига in any Russian case and asks which audiobook is playing. Never use for a general music now-playing request. The core supplies the recognized speaker context; do not infer a profile from conversation history. For saved reading history, call audiobooks_saved_books.",
             parameters = {
                 type = "object",
                 properties = {}
@@ -979,9 +988,9 @@ return {
             local total = current_book and chapter_count(current_book) or 0
             local chapter_label = current_book and ("Глава " .. tostring(current_book.chapter) .. " из " .. tostring(total)) or ""
             local author_label = chapter_label
-            local track_id = current_book and tostring(current_book.bookId) or ""
+            local track_id = current_book and ("audiobooks-candidate:aknigi24:" .. tostring(current_book.slug or current_book.bookId)) or ""
             if current_book and current_book.provider == "knigavuhe" then
-                track_id = "knigavuhe:" .. tostring(current_book.bookId)
+                track_id = "audiobooks-candidate:knigavuhe:" .. tostring(current_book.bookId)
                 author_label = tostring(current_book.author or "")
                 if current_book.reader and current_book.reader ~= "" then
                     author_label = author_label .. (author_label ~= "" and " · " or "") .. "читает " .. current_book.reader
@@ -989,7 +998,7 @@ return {
                 local part_title = chapter_title(current_book, current_book.chapter)
                 author_label = author_label .. (author_label ~= "" and " · " or "") .. part_title
             elseif current_book and current_book.provider == "aknigame" then
-                track_id = "aknigame:" .. tostring(current_book.bookId) .. ":" .. tostring(current_book.slug)
+                track_id = "audiobooks-candidate:aknigame:" .. tostring(current_book.bookId) .. ":" .. tostring(current_book.slug)
                 author_label = tostring(current_book.author or "")
                 if current_book.reader and current_book.reader ~= "" then
                     author_label = author_label .. (author_label ~= "" and " · " or "") .. "читает " .. current_book.reader
@@ -1042,6 +1051,18 @@ return {
             return "Остановились на главе " .. tostring(chapter) .. ", " .. time_label
         end
 
+        local raw_play_query = trim(args.query or args.id or "")
+        local normalized_play_query = normalize_text(raw_play_query)
+        local is_audiobook_request = normalized_play_query:find("аудиокниг", 1, true) ~= nil
+        local is_plugin_candidate = raw_play_query:match("^audiobooks%-dev%-candidate:aknigi24:[%w%-]+$") ~= nil
+            or raw_play_query:match("^audiobooks%-dev%-candidate:knigavuhe:%d+$") ~= nil
+            or raw_play_query:match("^audiobooks%-dev%-candidate:aknigame:%d+:[%w%-_]+$") ~= nil
+        if op == "play" and not is_audiobook_request and not is_plugin_candidate then
+            return {
+                error = "Это не запрос про аудиокнигу: я ничего не искал и не запускал. Повтори тот же запрос через play_music, указав в source любой другой ID из доступных музыкальных источников. Не повторяй вызов без source и не выбирай этот аудиокнижный источник.",
+                state = state()
+            }
+        end
         if op == "play" and not speaker_id and #known_speakers() > 0 then
             close_active_dialog()
             return {
@@ -1154,6 +1175,9 @@ return {
             if query == "" then
                 return { value = { items = empty_array(), tracks = empty_array() }, state = state() }
             end
+            if not normalize_text(query):find("аудиокниг", 1, true) then
+                return { error = "Для поиска аудиокниг запрос должен содержать слово «аудиокнига» в любой форме.", state = state() }
+            end
             local results, search_error = search_books(query)
             if not results then return { error = search_error or "Ничего не найдено.", state = state() } end
             sort_search_results(query, results)
@@ -1193,8 +1217,10 @@ return {
                     local source_name = source_label(provider)
                     local cover_base = provider == "knigavuhe" and KNIG_BASE or (provider == "aknigame" and AKNIGAME_BASE or BASE)
                     local book_id = provider == "aknigame"
-                        and ("aknigame:" .. tostring(book.bookId) .. ":" .. tostring(book.slug))
-                        or (provider == "knigavuhe" and ("knigavuhe:" .. tostring(book.bookId)) or tostring(book.bookId))
+                        and ("audiobooks-candidate:aknigame:" .. tostring(book.bookId) .. ":" .. tostring(book.slug))
+                        or (provider == "knigavuhe"
+                            and ("audiobooks-candidate:knigavuhe:" .. tostring(book.bookId))
+                            or ("audiobooks-candidate:aknigi24:" .. tostring(book.slug or book.bookId)))
                     items[#items + 1] = {
                         ID = book_id,
                         Title = tostring(book.title or result.title or "Без названия"),
@@ -1217,7 +1243,7 @@ return {
 
         if op == "play_id" then
             local id = tostring(args.id or "")
-            local book_scope_token, book_provider, book_id = id:match("^audiobooks%-book:([^:]+):([^:]+):(%d+)$")
+            local book_scope_token, book_provider, book_id = id:match("^audiobooks%-dev%-book:([^:]+):([^:]+):(%d+)$")
             if book_scope_token then
                 local scope = parse_scope_token(book_scope_token)
                 if not scope or (book_provider ~= "aknigi24" and book_provider ~= "knigavuhe" and book_provider ~= "aknigame") then
@@ -1236,7 +1262,7 @@ return {
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
             end
-            local scope_token_value, scoped_provider, scoped_book_id, scoped_chapter = id:match("^audiobooks%-chapter:([^:]+):([^:]+):(%d+):(%d+)$")
+            local scope_token_value, scoped_provider, scoped_book_id, scoped_chapter = id:match("^audiobooks%-dev%-chapter:([^:]+):([^:]+):(%d+):(%d+)$")
             if scope_token_value then
                 local scope = parse_scope_token(scope_token_value)
                 if not scope then return { error = "Голосовой профиль больше не найден.", state = state() } end
@@ -1256,86 +1282,28 @@ return {
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
             end
-            local aknigame_book_id, aknigame_slug, aknigame_chapter = id:match("^aknigame:(%d+):([%w%-_]+):(%d+)$")
-            if aknigame_book_id then
-                if not source_enabled("aknigame") then
-                    return { error = "Источник Akniga.me выключен в настройках плагина.", state = state() }
-                end
-                local chapter = tonumber(aknigame_chapter)
-                local book = current_book
-                if not book or book.provider ~= "aknigame" or tostring(book.bookId) ~= aknigame_book_id then
-                    local fetch_err
-                    book, fetch_err = fetch_aknigame_book_by_id(aknigame_book_id, aknigame_slug)
-                    if not book then return { error = fetch_err or "Книга Akniga.me больше недоступна.", state = state() } end
-                end
-                if not has_chapter(book, chapter) then
-                    return { error = "Глава книги Akniga.me больше недоступна.", state = state() }
-                end
-                book.speaker_id = active_speaker_id
-                book.speaker_scope_bound = true
-                local msg, err = play_chapter(book, chapter, 0)
-                if err then return { error = err, state = state() } end
-                return { value = msg, state = state() }
-            end
-            local aknigame_id, aknigame_book_slug = id:match("^aknigame:(%d+):([%w%-_]+)$")
-            if aknigame_id then
-                if not source_enabled("aknigame") then
-                    return { error = "Источник Akniga.me выключен в настройках плагина.", state = state() }
-                end
-                local book, err = fetch_aknigame_book_by_id(aknigame_id, aknigame_book_slug)
-                if not book then return { error = err or "Книга Akniga.me больше недоступна.", state = state() } end
-                local msg, play_err = start_book(book, true)
-                if play_err then return { error = play_err, state = state() } end
-                return { value = msg, state = state() }
-            end
-            local knig_book_id, knig_track_id = id:match("^knigavuhe:(%d+):(%d+)$")
-            if knig_book_id then
-                if not source_enabled("knigavuhe") then
-                    return { error = "Источник Knigavuhe выключен в настройках плагина.", state = state() }
-                end
-                knig_track_id = tonumber(knig_track_id)
-                local book = current_book
-                if not book or book.provider ~= "knigavuhe" or tostring(book.bookId) ~= knig_book_id then
-                    local fetch_err
-                    book, fetch_err = fetch_knig_book_by_id(knig_book_id)
-                    if not book then return { error = fetch_err or "Книга Knigavuhe больше недоступна.", state = state() } end
-                end
-                if not has_chapter(book, knig_track_id) then
-                    return { error = "Часть книги Knigavuhe больше недоступна.", state = state() }
-                end
-                book.speaker_id = active_speaker_id
-                book.speaker_scope_bound = true
-                local msg, err = play_chapter(book, knig_track_id, 0)
-                if err then return { error = err, state = state() } end
-                return { value = msg, state = state() }
-            end
-            local knig_id = id:match("^knigavuhe:(%d+)$")
-            if knig_id then
-                if not source_enabled("knigavuhe") then
-                    return { error = "Источник Knigavuhe выключен в настройках плагина.", state = state() }
-                end
-                local book, err = fetch_knig_book_by_id(knig_id)
-                if not book then return { error = err or "Книга Knigavuhe больше недоступна.", state = state() } end
-                local msg, play_err = start_book(book, true)
-                if play_err then return { error = play_err, state = state() } end
-                return { value = msg, state = state() }
-            end
-            local book_id, chapter_num = id:match("^(%d+):(%d+)$")
-            chapter_num = tonumber(chapter_num)
-            if book_id and chapter_num then
-                if not source_enabled("aknigi24") then
-                    return { error = "Источник Aknigi24 выключен в настройках плагина.", state = state() }
+            local chapter_provider, chapter_book_id, chapter_num = id:match("^audiobooks%-dev%-chapter:([^:]+):(%d+):(%d+)$")
+            if chapter_provider then
+                if not source_enabled(chapter_provider) then
+                    return { error = "Источник " .. source_label(chapter_provider) .. " выключен в настройках плагина.", state = state() }
                 end
                 local book = current_book
-                if not book or book.provider == "knigavuhe" or tostring(book.bookId) ~= book_id then
+                if not book or book.provider ~= chapter_provider or tostring(book.bookId) ~= chapter_book_id then
                     local fetch_err
-                    book, fetch_err = fetch_book_by_id(book_id)
-                    if not book then
-                        return { error = fetch_err or "Audiobook is no longer available.", state = state() }
+                    if chapter_provider == "aknigi24" then
+                        book, fetch_err = fetch_book_by_id(chapter_book_id)
+                    elseif chapter_provider == "knigavuhe" then
+                        book, fetch_err = fetch_knig_book_by_id(chapter_book_id)
+                    elseif chapter_provider == "aknigame" then
+                        book, fetch_err = fetch_aknigame_book_by_id(chapter_book_id)
+                    else
+                        return { error = "Неизвестный источник аудиокниги.", state = state() }
                     end
+                    if not book then return { error = fetch_err or "Книга больше недоступна.", state = state() } end
                 end
+                chapter_num = tonumber(chapter_num)
                 if not has_chapter(book, chapter_num) then
-                    return { error = "Audiobook chapter is no longer available.", state = state() }
+                    return { error = "Глава книги больше недоступна.", state = state() }
                 end
                 book.speaker_id = active_speaker_id
                 book.speaker_scope_bound = true
@@ -1343,19 +1311,35 @@ return {
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
             end
-            if not id:match("^%d+$") then
-                return { error = "Invalid audiobook chapter ID.", state = state() }
+
+            local candidate_provider, candidate_book_id, candidate_slug =
+                id:match("^audiobooks%-dev%-candidate:(aknigame):(%d+):([%w%-_]+)$")
+            if not candidate_provider then
+                candidate_provider, candidate_book_id = id:match("^audiobooks%-dev%-candidate:(knigavuhe):(%d+)$")
             end
-            if not source_enabled("aknigi24") then
-                return { error = "Источник Aknigi24 выключен в настройках плагина.", state = state() }
+            if not candidate_provider then
+                candidate_provider, candidate_book_id = id:match("^audiobooks%-dev%-candidate:(aknigi24):([%w%-]+)$")
             end
-            local book, err = fetch_book_by_id(id)
-            if not book then
-                return { error = err or "Audiobook is no longer available.", state = state() }
+            if candidate_provider then
+                if not source_enabled(candidate_provider) then
+                    return { error = "Источник " .. source_label(candidate_provider) .. " выключен в настройках плагина.", state = state() }
+                end
+                local book, fetch_err
+                if candidate_provider == "aknigi24" then
+                    book, fetch_err = fetch_book(candidate_book_id)
+                elseif candidate_provider == "knigavuhe" then
+                    book, fetch_err = fetch_knig_book_by_id(candidate_book_id)
+                elseif candidate_provider == "aknigame" then
+                    book, fetch_err = fetch_aknigame_book_by_id(candidate_book_id, candidate_slug)
+                else
+                    return { error = "Неизвестный источник аудиокниги.", state = state() }
+                end
+                if not book then return { error = fetch_err or "Книга больше недоступна.", state = state() } end
+                local msg, play_err = start_book(book, true)
+                if play_err then return { error = play_err, state = state() } end
+                return { value = msg, state = state() }
             end
-            local msg, err = start_book(book, true)
-            if err then return { error = err, state = state() } end
-            return { value = msg, state = state() }
+            return { error = "ID дорожки не принадлежит плагину аудиокниг.", state = state() }
         end
         if op == "play" then
             local query = tostring(args.query or args.id or "")
@@ -1363,14 +1347,6 @@ return {
                 local msg, err = resume_book()
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
-            end
-            if query:match("^%d+$") then
-                local book, err = fetch_book(query)
-                if book then
-                    local msg, play_err = start_book(book, true)
-                    if play_err then return { error = play_err, state = state() } end
-                    return { value = msg, state = state() }
-                end
             end
             local book, book_err = resolve_book_query(query)
             if not book then return { value = book_err or "Ничего не найдено.", state = state() } end
@@ -1381,7 +1357,7 @@ return {
 
         if op == "play_playlist" then
             local playlist_id = tostring(args.id or "")
-            local token, provider, book_id = playlist_id:match("^audiobooks%-book:([^:]+):([^:]+):(%d+)$")
+            local token, provider, book_id = playlist_id:match("^audiobooks%-dev%-book:([^:]+):([^:]+):(%d+)$")
             local scope = token and parse_scope_token(token) or nil
             local records = {}
             if token then
@@ -1391,7 +1367,7 @@ return {
                 local record = prune_positions(scope)[position_key_for(provider, book_id)]
                 if type(record) == "table" and source_enabled(provider) then records[1] = record end
             else
-                provider, book_id = playlist_id:match("^tracked:([^:]+):(%d+)$")
+                provider, book_id = playlist_id:match("^audiobooks-tracked:([^:]+):(%d+)$")
                 if provider == "aknigi24" or provider == "knigavuhe" or provider == "aknigame" then
                     scope = active_scope()
                     local record = prune_positions(scope)[position_key_for(provider, book_id)]
@@ -1399,7 +1375,7 @@ return {
                 end
             end
             if not token and #records == 0 then
-                token = playlist_id:match("^audiobooks%-profile:([^:]+)$")
+                token = playlist_id:match("^audiobooks%-dev%-profile:([^:]+)$")
                 scope = parse_scope_token(token)
                 if not scope then return { error = "Плейлист профиля больше недоступен.", state = state() } end
                 local positions = prune_positions(scope)
@@ -1477,7 +1453,7 @@ return {
 
         if op == "playlist_items" or op == "playlist_tracks" then
             local playlist_id = tostring(args.id or args.playlist_id or "")
-            local profile_token = playlist_id:match("^audiobooks%-profile:([^:]+)$")
+            local profile_token = playlist_id:match("^audiobooks%-dev%-profile:([^:]+)$")
             if profile_token then
                 local scope = parse_scope_token(profile_token)
                 if not scope then return { error = "Голосовой профиль больше не найден.", state = state() } end
@@ -1485,10 +1461,10 @@ return {
                 return { value = { items = books, tracks = books, title = scope_label(scope) }, state = state() }
             end
 
-            local token, provider, book_id = playlist_id:match("^audiobooks%-book:([^:]+):([^:]+):(%d+)$")
+            local token, provider, book_id = playlist_id:match("^audiobooks%-dev%-book:([^:]+):([^:]+):(%d+)$")
             local scope = token and parse_scope_token(token) or nil
             if not token then
-                provider, book_id = playlist_id:match("^tracked:([^:]+):(%d+)$")
+                provider, book_id = playlist_id:match("^audiobooks-tracked:([^:]+):(%d+)$")
                 if provider == "aknigi24" or provider == "knigavuhe" or provider == "aknigame" then
                     scope = active_scope()
                 end

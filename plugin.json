@@ -1,8 +1,8 @@
 {
     "id":  "audiobooks-snr93",
     "name":  "Аудиокниги SNR93",
-    "version":  "1.10.25",
-    "description":  "Аудиокниги с Aknigi24, Knigavuhe и Akniga.me: выбор источников и исполнителя, главы и перемотка.",
+    "version":  "1.10.29",
+    "description":  "Поиск и воспроизведение аудиокниг с поддерживаемых каталогов.",
     "author":  "SNR93",
     "kind":  "lua",
     "main":  "main.lua",
@@ -39,18 +39,18 @@
                           "*.akniga.me"
                       ],
     "settings":  [
-                    {
-                        "key":  "support_info",
-                        "label":  "Поддержка разработчика",
-                        "type":  "textarea",
-                        "default":  "🤘 Нравится плагин? Подкинь рыжебородому разрабу на чай и новые идеи! Даже небольшая поддержка помогает развитию проекта!\n\n🧡 Поддержать разработчика на Boosty: https://boosty.to/snr93/donate"
-                    },
-                    {
-                        "key":  "profile_summary",
-                        "label":  "Профили и книги",
-                        "type":  "textarea",
-                        "default":  ""
-                    },
+                     {
+                         "key":  "support_info",
+                         "label":  "Поддержка разработчика",
+                         "type":  "textarea",
+                         "default":  "🤘 Нравится плагин? Подкинь рыжебородому разрабу на чай и новые идеи! Даже небольшая поддержка помогает развитию проекта!\n\n🧡 Поддержать разработчика на Boosty: https://boosty.to/snr93/donate"
+                     },
+                     {
+                         "key":  "profile_summary",
+                         "label":  "Профили и книги",
+                         "type":  "textarea",
+                         "default":  ""
+                     },
                      {
                          "key":  "source_aknigi24_enabled",
                          "label":  "Использовать Aknigi24",
