@@ -49,11 +49,11 @@ local function aknigame_is_incomplete(value)
     return value == false or value == 0 or value == "0" or value == "false"
 end
 
-local function fetch_aknigame_json(path)
+local function fetch_aknigame_json(path, timeout_ms)
     if not source_enabled("aknigame") then
         return nil, "Источник Akniga.me выключен в настройках плагина."
     end
-    local body, err = fetch_aknigame_page(path)
+    local body, err = fetch_aknigame_page(path, timeout_ms)
     if not body then return nil, err end
     local ok, data = pcall(jarvis.json.decode, body)
     if ok and type(data) == "table" then return data end
@@ -87,8 +87,8 @@ local function aknigame_search_result(item)
     }
 end
 
-local function fetch_aknigame_search(query)
-    local data, err = fetch_aknigame_json("/search?q=" .. jarvis.urlencode(query) .. "&type=books&page=1")
+local function fetch_aknigame_search(query, timeout_ms)
+    local data, err = fetch_aknigame_json("/search?q=" .. jarvis.urlencode(query) .. "&type=books&page=1", timeout_ms)
     if not data then return nil, err end
     local props = type(data.props) == "table" and data.props or data
     local source_items = aknigame_items(props.result_albums or props.results or {})

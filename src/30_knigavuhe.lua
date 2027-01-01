@@ -38,9 +38,9 @@ local function parse_knig_search_results(html)
     return results
 end
 
-local function fetch_knig_search(query)
+local function fetch_knig_search(query, timeout_ms)
     if not source_enabled("knigavuhe") then return nil, "Источник Knigavuhe выключен в настройках плагина." end
-    local html, err = fetch_knig_page("/search/?q=" .. jarvis.urlencode(query))
+    local html, err = fetch_knig_page("/search/?q=" .. jarvis.urlencode(query), timeout_ms)
     if not html then return nil, err end
     local results = parse_knig_search_results(html)
     if #results == 0 then return nil, "В Knigavuhe ничего не найдено." end

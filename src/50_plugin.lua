@@ -1,5 +1,10 @@
 -- ===== Тексты =====
 
+local pending_book_followup = nil
+local BOOK_FOLLOWUP_TTL_MS = 45000
+local CONFIRM_DIALOG_RETRY_MS = 500
+local MAX_CONFIRM_DIALOG_ATTEMPTS = 4
+
 local function now_playing_text(scope)
     scope = scope or active_scope()
     if not current_book or book_scope(current_book) ~= scope then
@@ -88,48 +93,81 @@ local function parse_seek_command(query)
     return backward and -amount or amount
 end
 
-local function search_books(query)
+local function exact_title_matches(query, items)
+    local normalized_query = norm_cmd(query)
+    if normalized_query == "" or type(items) ~= "table" then return {} end
+
+    local matches = {}
+    for _, item in ipairs(items) do
+        if type(item) == "table" and norm_cmd(item.title or "") == normalized_query then
+            matches[#matches + 1] = item
+        end
+    end
+    return matches
+end
+
+local function search_books(query, options)
+    local fast_search = type(options) == "table" and options.fast == true
+    local timeout_ms = fast_search and 3500 or nil
     local results = {}
     local enabled_sources = 0
     local restricted_knig_count = 0
     if source_enabled("aknigi24") then
         enabled_sources = enabled_sources + 1
-        local aknigi = fetch_search(query)
+        local aknigi = fetch_search(query, timeout_ms)
         if type(aknigi) == "table" then
             for _, item in ipairs(aknigi) do
                 item.provider = "aknigi24"
                 results[#results + 1] = item
             end
+            if fast_search then
+                local exact = exact_title_matches(query, aknigi)
+                if #exact > 0 then return exact, nil end
+            end
         end
     end
     if source_enabled("knigavuhe") then
         enabled_sources = enabled_sources + 1
-        local knig = fetch_knig_search(query)
+        local knig = fetch_knig_search(query, timeout_ms)
         if type(knig) == "table" then
             local checked = 0
+            local provider_results = {}
             for _, item in ipairs(knig) do
                 if checked >= MAX_KNIG_RESULTS then break end
                 checked = checked + 1
-                local book, _, availability = fetch_knig_book_by_id(item.bookId, item.slug)
-                if book then
-                    results[#results + 1] = book
-                elseif availability == "restricted" then
-                    restricted_knig_count = restricted_knig_count + 1
-                else
+                if fast_search then
                     results[#results + 1] = item
+                    provider_results[#provider_results + 1] = item
+                else
+                    local book, _, availability = fetch_knig_book_by_id(item.bookId, item.slug)
+                    if book then
+                        results[#results + 1] = book
+                    elseif availability == "restricted" then
+                        restricted_knig_count = restricted_knig_count + 1
+                    else
+                        results[#results + 1] = item
+                    end
                 end
+            end
+            if fast_search then
+                local exact = exact_title_matches(query, provider_results)
+                if #exact > 0 then return exact, nil end
             end
         end
     end
     if source_enabled("aknigame") then
         enabled_sources = enabled_sources + 1
-        local aknigame = fetch_aknigame_search(query)
+        local aknigame = fetch_aknigame_search(query, timeout_ms)
         if type(aknigame) == "table" then
             local checked = 0
             for _, item in ipairs(aknigame) do
                 if checked >= MAX_AKNIGAME_RESULTS then break end
                 checked = checked + 1
                 results[#results + 1] = item
+            end
+            if fast_search then
+                local exact = exact_title_matches(query, aknigame)
+                if #exact > 0 then return exact, nil end
             end
         end
     end
@@ -139,121 +177,6 @@ local function search_books(query)
     end
     if #results == 0 then return nil, "Ничего не найдено ни на Aknigi24, ни на Knigavuhe, ни на Akniga.me." end
     return results, nil
-end
-
-local async_search_jobs = {}
-local ASYNC_SEARCH_TTL_MS = 120000
-local ASYNC_SEARCH_MAX_JOBS = 4
-
-local function async_aknigame_results(body)
-    local ok, data = pcall(jarvis.json.decode, body)
-    if not ok or type(data) ~= "table" then
-        local page = body:match('data%-page="(.-)"') or body:match("data%-page='(.-)'")
-        if not page then return {} end
-        ok, data = pcall(jarvis.json.decode, decode_html_entities(page))
-        if not ok or type(data) ~= "table" then return {} end
-    end
-    local props = type(data.props) == "table" and data.props or data
-    local source_items = aknigame_items(props.result_albums or props.results or {})
-    local results, seen = {}, {}
-    for _, item in ipairs(source_items) do
-        local result = aknigame_search_result(item)
-        if result then
-            local key = result.bookId .. ":" .. norm_cmd(result.reader)
-            if not seen[key] then
-                seen[key] = true
-                results[#results + 1] = result
-            end
-            if #results >= MAX_AKNIGAME_RESULTS then break end
-        end
-    end
-    return results
-end
-
-local function start_async_book_search(query, scope)
-    local key = tostring(scope) .. "\0" .. norm_cmd(query)
-    local now = jarvis.now()
-    for old_key, old_job in pairs(async_search_jobs) do
-        if now - old_job.started_at > ASYNC_SEARCH_TTL_MS then async_search_jobs[old_key] = nil end
-    end
-    local job = async_search_jobs[key]
-    if job then
-        if not job.complete then return nil, "pending" end
-        async_search_jobs[key] = nil
-        local results = {}
-        for _, item in ipairs(job.aknigi or {}) do results[#results + 1] = item end
-        local restricted_knig_count = 0
-        for i, item in ipairs(job.knig or {}) do
-            if i > MAX_KNIG_RESULTS then break end
-            local book, _, availability = fetch_knig_book_by_id(item.bookId, item.slug)
-            if book then
-                results[#results + 1] = book
-            elseif availability == "restricted" then
-                restricted_knig_count = restricted_knig_count + 1
-            else
-                results[#results + 1] = item
-            end
-        end
-        for i, item in ipairs(job.aknigame or {}) do
-            if i > MAX_AKNIGAME_RESULTS then break end
-            results[#results + 1] = item
-        end
-        if #results == 0 and restricted_knig_count > 0 then
-            return nil, "Найденные книги Knigavuhe недоступны для бесплатного воспроизведения в плеере."
-        end
-        if #results == 0 then
-            return nil, "Ничего не найдено ни на Aknigi24, ни на Knigavuhe, ни на Akniga.me."
-        end
-        return results
-    end
-
-    local enabled = {
-        aknigi24 = source_enabled("aknigi24"),
-        knigavuhe = source_enabled("knigavuhe"),
-        aknigame = source_enabled("aknigame")
-    }
-    local pending = 0
-    for _, is_enabled in pairs(enabled) do if is_enabled then pending = pending + 1 end end
-    if pending == 0 then return nil, "Все источники аудиокниг выключены в настройках плагина." end
-    local count = 0
-    for _ in pairs(async_search_jobs) do count = count + 1 end
-    if count >= ASYNC_SEARCH_MAX_JOBS then
-        return nil, "Уже выполняется несколько поисков. Повторите запрос чуть позже."
-    end
-
-    job = { started_at = now, pending = pending, complete = false }
-    async_search_jobs[key] = job
-    local function finish(provider, body, err)
-        if provider == "aknigi24" then
-            local items = body and parse_search_results(body) or {}
-            for _, item in ipairs(items) do item.provider = "aknigi24" end
-            job.aknigi = items
-        elseif provider == "knigavuhe" then
-            job.knig = body and parse_knig_search_results(body) or {}
-        elseif provider == "aknigame" then
-            job.aknigame = body and async_aknigame_results(body) or {}
-        end
-        job.errors = job.errors or {}
-        if err then job.errors[provider] = tostring(err) end
-        job.pending = job.pending - 1
-        job.complete = job.pending == 0
-    end
-    if enabled.aknigi24 then
-        fetch_site_async(BASE, "/search?q=" .. jarvis.urlencode(query), function(body, err)
-            finish("aknigi24", body, err)
-        end)
-    end
-    if enabled.knigavuhe then
-        fetch_site_async(KNIG_BASE, "/search/?q=" .. jarvis.urlencode(query), function(body, err)
-            finish("knigavuhe", body, err)
-        end)
-    end
-    if enabled.aknigame then
-        fetch_site_async(AKNIGAME_BASE, "/search?q=" .. jarvis.urlencode(query) .. "&type=books&page=1", function(body, err)
-            finish("aknigame", body, err)
-        end)
-    end
-    return nil, "pending"
 end
 
 local function search_relevance(query, item)
@@ -300,9 +223,31 @@ local function sort_search_results(query, results)
 end
 
 local function candidate_token(item)
-    if item.provider == "knigavuhe" then return "audiobooks-candidate:knigavuhe:" .. tostring(item.bookId) end
-    if item.provider == "aknigame" then return "audiobooks-candidate:aknigame:" .. tostring(item.bookId) .. ":" .. tostring(item.slug) end
-    return "audiobooks-candidate:aknigi24:" .. tostring(item.slug)
+    if item.provider == "knigavuhe" then return "audiobooks-dev-candidate:knigavuhe:" .. tostring(item.bookId) end
+    if item.provider == "aknigame" then return "audiobooks-dev-candidate:aknigame:" .. tostring(item.bookId) .. ":" .. tostring(item.slug) end
+    return "audiobooks-dev-candidate:aknigi24:" .. tostring(item.slug)
+end
+
+local function parse_candidate_token(value)
+    value = trim(value)
+    local token = value:match("^(audiobooks%-dev%-candidate:.*)$")
+        or value:match("^(audiobooks%-candidate:.*)$")
+    if not token then return nil end
+
+    local provider, book_id, slug = token:match("^audiobooks%-dev%-candidate:(aknigame):(%d+):([%w%-_]+)$")
+    if not provider then
+        provider, book_id, slug = token:match("^audiobooks%-candidate:(aknigame):(%d+):([%w%-_]+)$")
+    end
+    if provider then return provider, book_id, slug end
+
+    provider, book_id = token:match("^audiobooks%-dev%-candidate:(knigavuhe):(%d+)$")
+    if not provider then provider, book_id = token:match("^audiobooks%-candidate:(knigavuhe):(%d+)$") end
+    if provider then return provider, book_id end
+
+    provider, slug = token:match("^audiobooks%-dev%-candidate:(aknigi24):([%w%-_]+)$")
+    if not provider then provider, slug = token:match("^audiobooks%-candidate:(aknigi24):([%w%-_]+)$") end
+    if provider then return provider, slug end
+    return nil
 end
 
 local function fetch_candidate_book(item)
@@ -328,10 +273,143 @@ local function describe_candidate(item)
     return candidate_token(item) .. " — " .. table.concat(details, "; ")
 end
 
-local function resolve_book_query(query)
-    local candidate_provider, candidate_id, candidate_slug = query:match("^audiobooks%-dev%-candidate:(aknigame):(%d+):([%w%-_]+)$")
-    if not candidate_provider then candidate_provider, candidate_id = query:match("^audiobooks%-dev%-candidate:(knigavuhe):(%d+)$") end
-    if not candidate_provider then candidate_provider, candidate_id = query:match("^audiobooks%-dev%-candidate:(aknigi24):([%w%-]+)$") end
+local function ask_for_book_title(scope)
+    pending_book_followup = {
+        stage = "title",
+        scope = scope or active_scope(),
+        expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+    }
+    return "Назовите название, автора или чтеца книги."
+end
+
+local function process_pending_book_followup(text, scope)
+    local pending = pending_book_followup
+    if type(pending) ~= "table" then return nil end
+    if jarvis.now() > (tonumber(pending.expires_at) or 0) or pending.scope ~= (scope or active_scope()) then
+        pending_book_followup = nil
+        return nil
+    end
+
+    local query = trim(text)
+    local normalized = normalize_text(query):gsub("[%?!%.]+$", "")
+    if normalized == "отмена" or normalized == "не надо" or normalized == "забудь" then
+        pending_book_followup = nil
+        return "Хорошо, поиск книги отменён."
+    end
+
+    if pending.stage == "confirm" then
+        if normalized == "нет" or normalized == "не включай" or normalized == "другую" then
+            pending.stage = "title"
+            pending.candidate = nil
+            pending.expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+            return "Назовите другую книгу."
+        end
+        local affirmative = normalized == "да" or normalized == "давай" or normalized == "включай"
+            or normalized == "начинай" or normalized == "начнем" or normalized == "начнём"
+            or normalized == "конечно" or normalized == "угу" or normalized == "хорошо"
+            or normalized:match("^да[%s,]+") ~= nil
+        if not affirmative then return "Сказать «да», чтобы начать прослушивание, или назовите другую книгу." end
+
+        local selected = pending.candidate
+        local selected_scope = pending.scope
+        pending_book_followup = nil
+        local book, err = fetch_candidate_book(selected)
+        if not book then return err or "Не удалось загрузить найденную книгу." end
+        local speaker_scope = selected_scope ~= SHARED_SCOPE and selected_scope or nil
+        local message, play_error = start_book(book, true, speaker_scope)
+        return message or play_error
+    end
+
+    if query == "" then return "Назовите название книги, автора или чтеца." end
+    local results, err = search_books(query, { fast = true })
+    if not results or #results == 0 then
+        pending.expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+        return (err or "Книгу не нашёл.") .. " Назовите название ещё раз или скажите «отмена»."
+    end
+
+    local exact = exact_title_matches(query, results)
+    local candidate = #exact == 1 and exact[1] or (#exact == 0 and #results == 1 and results[1] or nil)
+    if not candidate then
+        local matches = #exact > 1 and exact or results
+        local lines = { "Нашёл несколько вариантов. Назовите автора или чтеца:" }
+        for index = 1, math.min(#matches, MAX_SEARCH_RESULTS + MAX_KNIG_RESULTS + MAX_AKNIGAME_RESULTS) do
+            lines[#lines + 1] = tostring(index) .. ". " .. describe_candidate(matches[index])
+        end
+        pending.expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+        return table.concat(lines, "\n")
+    end
+
+    pending.stage = "confirm"
+    pending.candidate = candidate
+    pending.expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+    local description = { "Нашёл «" .. tostring(candidate.title or query) .. "»" }
+    if candidate.author and candidate.author ~= "" then description[#description + 1] = "автор " .. candidate.author end
+    if candidate.reader and candidate.reader ~= "" then description[#description + 1] = "читает " .. candidate.reader end
+    return table.concat(description, ", ") .. ". Сказать «да», чтобы начать прослушивание?"
+end
+
+local function confirmation_dialog_text(candidate)
+    local details = { "Нашёл «" .. tostring(candidate.title or "аудиокнигу") .. "»" }
+    if candidate.author and candidate.author ~= "" then details[#details + 1] = "автор " .. candidate.author end
+    if candidate.reader and candidate.reader ~= "" then details[#details + 1] = "читает " .. candidate.reader end
+    return table.concat(details, ", ") .. ". Начать прослушивание?"
+end
+
+local function schedule_confirmation_dialog(expected_token, attempt)
+    local pending = pending_book_followup
+    if type(pending) ~= "table" or pending.stage ~= "confirm" or not pending.candidate
+        or candidate_token(pending.candidate) ~= expected_token then return end
+
+    local scheduled, timer_id = pcall(jarvis.timers.after, CONFIRM_DIALOG_RETRY_MS, function()
+        local current = pending_book_followup
+        if type(current) ~= "table" or current.stage ~= "confirm" or not current.candidate
+            or candidate_token(current.candidate) ~= expected_token then return end
+
+        local active = false
+        if jarvis.dialog and type(jarvis.dialog.active) == "function" then
+            local active_ok, active_value = pcall(jarvis.dialog.active)
+            active = active_ok and active_value == true
+        end
+        if active then
+            if attempt < MAX_CONFIRM_DIALOG_ATTEMPTS then
+                schedule_confirmation_dialog(expected_token, attempt + 1)
+            else
+                current.confirm_dialog_scheduled = false
+                if jarvis.log then pcall(jarvis.log, "Аудиокниги: не удалось открыть диалог подтверждения — активен другой разговор.") end
+            end
+            return
+        end
+
+        local candidate = current.candidate
+        local prompt = "Ты продолжаешь подтверждение запуска найденной аудиокниги «" .. tostring(candidate.title or "") .. "». " ..
+            "Дождись ответа пользователя. Если он подтверждает любыми словами, включая «да», «давай», «конечно», «начнём» или «начнем», " ..
+            "немедленно вызови audiobooks_dev_confirm_play с confirmed=true. Если он отказывается, вызови этот инструмент с confirmed=false. " ..
+            "Не задавай вопрос повторно, не ищи книгу ещё раз и не переключайся на музыкальные источники."
+        local started, result = pcall(jarvis.dialog.start, confirmation_dialog_text(candidate), prompt)
+        if started and type(result) == "table" and result.ok == true then
+            current.confirm_dialog_started = true
+            return
+        end
+
+        local reason = started and type(result) == "table" and tostring(result.reason or "unknown") or tostring(result)
+        if reason == "busy" and attempt < MAX_CONFIRM_DIALOG_ATTEMPTS then
+            schedule_confirmation_dialog(expected_token, attempt + 1)
+            return
+        end
+        current.confirm_dialog_scheduled = false
+        if jarvis.log then pcall(jarvis.log, "Аудиокниги: диалог подтверждения не запустился (" .. reason .. ").") end
+    end)
+    if scheduled then
+        pending.confirm_dialog_scheduled = true
+        pending.confirm_dialog_timer_id = timer_id
+    else
+        pending.confirm_dialog_scheduled = false
+        if jarvis.log then pcall(jarvis.log, "Аудиокниги: не удалось запланировать диалог подтверждения.") end
+    end
+end
+
+local function resolve_book_query(query, options)
+    local candidate_provider, candidate_id, candidate_slug = parse_candidate_token(query)
     if candidate_provider then
         if not source_enabled(candidate_provider) then
             return nil, "Источник " .. source_label(candidate_provider) .. " выключен в настройках плагина."
@@ -342,7 +420,7 @@ local function resolve_book_query(query)
         return nil, "Неизвестный источник аудиокниги."
     end
 
-    local results, err = search_books(query)
+    local results, err = search_books(query, options)
     if not results then return nil, err end
     local preference_results = {}
     for _, item in ipairs(results) do
@@ -513,6 +591,15 @@ return {
         if type(event) ~= "table" then return end
         local event_type = tostring(event.type or "")
         local source = tostring(event.source or "")
+        if event_type == "dialog.ended" then
+            local reason = tostring(event.reason or "")
+            local pending = pending_book_followup
+            if (reason == "idle" or reason == "command") and type(pending) == "table"
+                and pending.stage == "confirm" and pending.candidate and not pending.confirm_dialog_started
+                and not pending.confirm_dialog_scheduled then
+                schedule_confirmation_dialog(candidate_token(pending.candidate), 1)
+            end
+        end
         if event_type == "dialog.ended"
             or event_type == "dialog.listening" and (source == "word" or source == "слово"
                 or source == "кнопка в настройках" or source == "ready") then
@@ -536,7 +623,9 @@ return {
             or saved_books_query == "покажи сохранённые аудиокниги"
             or saved_books_query == "покажи сохраненные аудиокниги"
         )
-        local search_query = q:match("^найди%s+аудиокниг[^%s]*%s+(.+)$")
+        local search_query = q:match("^найди%s+книг[^%s]*%s+(.+)$")
+            or q:match("^найди%s+мне%s+книг[^%s]*%s+(.+)$")
+            or q:match("^найди%s+аудиокниг[^%s]*%s+(.+)$")
             or q:match("^найди%s+мне%s+аудиокниг[^%s]*%s+(.+)$")
             or q:match("^поиск%s+аудиокниг[^%s]*%s+(.+)$")
         local play_query = q:match("^включи%s+аудиокниг[^%s]*%s+(.+)$")
@@ -548,10 +637,21 @@ return {
             or q == "остановить" or q == "продолжить" or q == "продолжи" or q == "играй"
             or q == "где я остановился" or q == "что играет"
         )
-        local asks_for_search = q:match("^найди%s+аудиокниг[^%s]*$") ~= nil
+        local asks_for_search = q:match("^найди%s+книг[^%s]*$") ~= nil
+            or q:match("^найди%s+мне%s+книг[^%s]*$") ~= nil
+            or q:match("^найди%s+аудиокниг[^%s]*$") ~= nil
             or q:match("^найди%s+мне%s+аудиокниг[^%s]*$") ~= nil
         local is_audiobook_command = is_saved_books_query or asks_for_search or search_query ~= nil or play_query ~= nil
             or has_audiobook_term or asks_for_book_control
+
+        local is_book_control_phrase = asks_for_book_control or q == "стоп" or q == "останови"
+            or q == "остановить" or q == "пауза" or q == "продолжить" or q == "продолжи"
+        if pending_book_followup and is_book_control_phrase then
+            pending_book_followup = nil
+        elseif pending_book_followup then
+            local followup = process_pending_book_followup(text, active_scope())
+            if followup then return followup end
+        end
 
         if not speaker_id and #known_speakers() > 0 and is_audiobook_command then
             close_active_dialog()
@@ -563,13 +663,24 @@ return {
         end
 
         if asks_for_search then
-            return "Назовите книгу: скажите «найди аудиокнигу <название>»."
+            return ask_for_book_title(active_scope())
         end
 
         local query = search_query
         if query and query ~= "" then
-            local results, err = search_books(query)
+            local results, err = search_books(query, { fast = true })
             if not results then return err end
+            local exact = exact_title_matches(query, results)
+            if #exact == 1 then
+                pending_book_followup = {
+                    stage = "confirm",
+                    candidate = exact[1],
+                    scope = active_scope(),
+                    expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+                }
+                local candidate = exact[1]
+                return "Нашёл «" .. tostring(candidate.title or query) .. "». Сказать «да», чтобы начать прослушивание?"
+            end
             local lines = { "Нашёл:" }
             for i = 1, math.min(#results, MAX_SEARCH_RESULTS + MAX_KNIG_RESULTS) do
                 local item = results[i]
@@ -693,7 +804,7 @@ return {
             }
         end
 
-        if req.action == "manage-books" then
+        if req.action == "manage-books-dev" then
             local function sorted_records(scope)
                 local positions = prune_positions(scope)
                 local records = {}
@@ -896,26 +1007,82 @@ return {
 
     tools = {
         {
-            name = "audiobooks_search",
-            description = "Call this tool only when the user's latest request explicitly contains the Russian word аудиокнига in any case (аудиокнигу, аудиокнигой, аудиокниге, аудиокниги, аудиокнигами, аудиокнигах). Never call it for a song, artist, genre, playlist, or a request that only says книга/книгу. Keep the explicit word аудиокнига in query. Search Aknigi24, Knigavuhe, and Akniga.me for complete playable audiobooks. Restricted or incomplete versions are excluded. The core supplies the recognized speaker context; do not infer a profile from conversation history. If the result says the search is still running, call this tool again with the same query. Results include source, author, and reader where available. If multiple reader variants are found, ask which reader the user prefers. Start a selected result with the core play_music tool, source audiobooks-snr93, and the exact candidate ID returned by this tool. If play_music reports startup is still being checked, call audiobooks_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen reader is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
+            name = "audiobooks_dev_confirm_play",
+            description = "Use only inside the audiobook plugin's dedicated confirmation dialog after it has already found one exact book and asked whether to start playback. Call with confirmed=true for any clear affirmative, including да, давай, конечно, начнём, or начнем; call with confirmed=false for refusal. Never search for another book here.",
             parameters = {
                 type = "object",
                 properties = {
-                    query = { type = "string", description = "Запрос со словом «аудиокнига» в любой форме, например «аудиокнигу Дюна»" }
+                    confirmed = { type = "boolean", description = "Whether the user agreed to start the already selected audiobook." }
+                },
+                required = { "confirmed" }
+            },
+            handler = function(args, ctx)
+                local pending = pending_book_followup
+                local scope
+                if type(ctx) == "table" and type(ctx.speaker) == "table" then
+                    scope = profile_scope_for_tool(args, ctx)
+                elseif type(pending) == "table" and pending.confirm_dialog_started then
+                    -- Диалог создан плагином для уже проверенного владельца книги.
+                    scope = pending.scope
+                else
+                    scope = profile_scope_for_tool(args, ctx)
+                end
+                if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
+                if type(pending) ~= "table" or pending.stage ~= "confirm" or pending.scope ~= scope then
+                    return "Подтверждение книги уже истекло. Назовите её ещё раз, и я выполню поиск."
+                end
+                if type(args) ~= "table" or args.confirmed ~= true then
+                    pending_book_followup = nil
+                    if jarvis.dialog and type(jarvis.dialog.close) == "function" then pcall(jarvis.dialog.close) end
+                    return "Хорошо, не запускаю книгу."
+                end
+                local message = process_pending_book_followup("да", scope)
+                if jarvis.dialog and type(jarvis.dialog.close) == "function" then pcall(jarvis.dialog.close) end
+                return message or "Не удалось подтвердить запуск книги. Назовите её ещё раз."
+            end
+        },
+        {
+            name = "audiobooks_dev_search",
+            description = "Use this tool when the user's intent is clearly to find or listen to a BOOK, even when they do not say аудиокнига. Examples: find or play a named book, novel, or story; ask for a book by author or narrator; continue the current book; or resume its chapter. The query must contain a title, author, narrator, or other identifying detail; for a generic request, ask what book they want. Never use this tool for a song, track, artist, album, genre, playlist, or an actual bus trip. Search Aknigi24, Knigavuhe, and Akniga.me and return the results during this tool call. Do not tell the user to repeat a pending search. After giving one unambiguous book result, ask whether to start it. If the user answers Да, Да, давай, Конечно, Начнём, Начнем, or another clear affirmative to that question, treat it as permission and immediately call core play_music with source audiobooks-snr93 and the exact candidate ID from the latest search. Do not ask again, search again, or switch to another music source. A search alone is not permission to start playback. Results include source, author, and narrator where available. If multiple narrator variants are found, ask which narrator the user prefers before asking to start playback. If play_music reports startup is still being checked, call audiobooks_dev_playback_status until it confirms playback or reports failure. Do not retry play_music while startup is pending. The chosen narrator is remembered for future requests. Use core music_control command=next/prev for chapter navigation.",
+            parameters = {
+                type = "object",
+                properties = {
+                    query = { type = "string", description = "Название или другие данные для поиска книги; слово «аудиокнига» не требуется. Например: «Последний автобус до села Глубокое»" }
                 },
                 required = { "query" }
             },
             handler = function(args, ctx)
                 local query = type(args) == "table" and tostring(args.query or "") or ""
                 if query == "" then return "Укажите название." end
-                if not normalize_text(query):find("аудиокниг", 1, true) then
-                    return "Для поиска аудиокниг запрос должен содержать слово «аудиокнига» в любой форме."
-                end
+                local normalized_query = normalize_text(query):gsub("[%?!%.]+$", "")
+                local generic_queries = {
+                    ["книга"] = true, ["книгу"] = true, ["книги"] = true,
+                    ["аудиокнига"] = true, ["аудиокнигу"] = true, ["аудиокниги"] = true,
+                    ["аудиокнигой"] = true, ["аудиокниге"] = true, ["аудиокниг"] = true,
+                    ["найди книгу"] = true, ["найди мне книгу"] = true,
+                    ["найди аудиокнигу"] = true, ["найди мне аудиокнигу"] = true,
+                    ["хочу книгу"] = true, ["хочу аудиокнигу"] = true,
+                    ["что-нибудь послушать"] = true, ["что нибудь послушать"] = true,
+                    ["любую книгу"] = true, ["любую аудиокнигу"] = true
+                }
                 local scope = profile_scope_for_tool(args, ctx)
                 if not scope then return "Я не узнал вас по голосу. Попробуйте ещё раз." end
-                local results, err = start_async_book_search(query, scope)
-                if err == "pending" then return "Поиск ещё выполняется. Повторите вызов с тем же названием через короткое время." end
+                if generic_queries[normalized_query] then
+                    return ask_for_book_title(scope)
+                end
+                local results, err = search_books(query, { fast = true })
                 if not results then return err end
+                local exact = exact_title_matches(query, results)
+                if #exact == 1 then
+                    pending_book_followup = {
+                        stage = "confirm",
+                        candidate = exact[1],
+                        scope = scope,
+                        expires_at = jarvis.now() + BOOK_FOLLOWUP_TTL_MS
+                    }
+                else
+                    pending_book_followup = nil
+                end
                 local lines = { "Нашёл:" }
                 for i = 1, math.min(#results, MAX_SEARCH_RESULTS + MAX_KNIG_RESULTS + MAX_AKNIGAME_RESULTS) do
                     local item = results[i]
@@ -925,7 +1092,7 @@ return {
             end
         },
         {
-            name = "audiobooks_playback_status",
+            name = "audiobooks_dev_playback_status",
             description = "Check whether the most recent audiobook start or voice-requested seek was confirmed by the player. After play_music or music_control returns the plugin message that playback is still being checked, call this tool. If it says the player is still buffering, wait briefly and call again; do not repeat the playback or seek command. Tell the user playback started or the seek completed only after this tool returns confirmation. The core supplies the recognized speaker context; do not infer a profile from conversation history.",
             parameters = {
                 type = "object",
@@ -938,7 +1105,7 @@ return {
             end
         },
         {
-            name = "audiobooks_saved_books",
+            name = "audiobooks_dev_saved_books",
             description = "Use only when the user's latest request explicitly says аудиокнига in any Russian case and asks which audiobooks are saved or in progress. Never use for generic requests about books, songs, artists, genres, playlists, or music. The core supplies the recognized speaker context; do not infer a profile from conversation history. Use only records returned by this tool.",
             parameters = {
                 type = "object",
@@ -951,8 +1118,8 @@ return {
             end
         },
         {
-            name = "audiobooks_now_playing",
-            description = "Use only when the user's latest request explicitly says аудиокнига in any Russian case and asks which audiobook is playing. Never use for a general music now-playing request. The core supplies the recognized speaker context; do not infer a profile from conversation history. For saved reading history, call audiobooks_saved_books.",
+            name = "audiobooks_dev_now_playing",
+            description = "Use only when the user's latest request explicitly says аудиокнига in any Russian case and asks which audiobook is playing. Never use for a general music now-playing request. The core supplies the recognized speaker context; do not infer a profile from conversation history. For saved reading history, call audiobooks_dev_saved_books.",
             parameters = {
                 type = "object",
                 properties = {}
@@ -988,9 +1155,9 @@ return {
             local total = current_book and chapter_count(current_book) or 0
             local chapter_label = current_book and ("Глава " .. tostring(current_book.chapter) .. " из " .. tostring(total)) or ""
             local author_label = chapter_label
-            local track_id = current_book and ("audiobooks-candidate:aknigi24:" .. tostring(current_book.slug or current_book.bookId)) or ""
+            local track_id = current_book and ("audiobooks-dev-candidate:aknigi24:" .. tostring(current_book.slug or current_book.bookId)) or ""
             if current_book and current_book.provider == "knigavuhe" then
-                track_id = "audiobooks-candidate:knigavuhe:" .. tostring(current_book.bookId)
+                track_id = "audiobooks-dev-candidate:knigavuhe:" .. tostring(current_book.bookId)
                 author_label = tostring(current_book.author or "")
                 if current_book.reader and current_book.reader ~= "" then
                     author_label = author_label .. (author_label ~= "" and " · " or "") .. "читает " .. current_book.reader
@@ -998,7 +1165,7 @@ return {
                 local part_title = chapter_title(current_book, current_book.chapter)
                 author_label = author_label .. (author_label ~= "" and " · " or "") .. part_title
             elseif current_book and current_book.provider == "aknigame" then
-                track_id = "audiobooks-candidate:aknigame:" .. tostring(current_book.bookId) .. ":" .. tostring(current_book.slug)
+                track_id = "audiobooks-dev-candidate:aknigame:" .. tostring(current_book.bookId) .. ":" .. tostring(current_book.slug)
                 author_label = tostring(current_book.author or "")
                 if current_book.reader and current_book.reader ~= "" then
                     author_label = author_label .. (author_label ~= "" and " · " or "") .. "читает " .. current_book.reader
@@ -1019,7 +1186,7 @@ return {
             local next_items = current_book and not current_book.finished and chapter_queue(current_book) or empty_array()
             return {
                 source = "audiobooks-snr93",
-                source_name = "Аудиокниги SNR93",
+                source_name = "Аудиокниги SNR93 (dev)",
                 active = current_book ~= nil,
                 playing = owned and not current_book.finished and audio.playing == true or false,
                 paused = current_book ~= nil and is_paused,
@@ -1052,14 +1219,9 @@ return {
         end
 
         local raw_play_query = trim(args.query or args.id or "")
-        local normalized_play_query = normalize_text(raw_play_query)
-        local is_audiobook_request = normalized_play_query:find("аудиокниг", 1, true) ~= nil
-        local is_plugin_candidate = raw_play_query:match("^audiobooks%-dev%-candidate:aknigi24:[%w%-]+$") ~= nil
-            or raw_play_query:match("^audiobooks%-dev%-candidate:knigavuhe:%d+$") ~= nil
-            or raw_play_query:match("^audiobooks%-dev%-candidate:aknigame:%d+:[%w%-_]+$") ~= nil
-        if op == "play" and not is_audiobook_request and not is_plugin_candidate then
+        if op == "play" and raw_play_query == "" then
             return {
-                error = "Это не запрос про аудиокнигу: я ничего не искал и не запускал. Повтори тот же запрос через play_music, указав в source любой другой ID из доступных музыкальных источников. Не повторяй вызов без source и не выбирай этот аудиокнижный источник.",
+                error = "Укажите название аудиокниги или candidate ID из результата поиска.",
                 state = state()
             }
         end
@@ -1088,7 +1250,7 @@ return {
                         local progress = tracked_status(record)
                         if progress ~= "" then author = author .. (author ~= "" and " · " or "") .. progress end
                         books[#books + 1] = {
-                            ID = "audiobooks-book:" .. scope_token(scope) .. ":" .. provider .. ":" .. book_id,
+                            ID = "audiobooks-dev-book:" .. scope_token(scope) .. ":" .. provider .. ":" .. book_id,
                             Title = tostring(record.title),
                             Author = author,
                             kind = "track",
@@ -1217,10 +1379,10 @@ return {
                     local source_name = source_label(provider)
                     local cover_base = provider == "knigavuhe" and KNIG_BASE or (provider == "aknigame" and AKNIGAME_BASE or BASE)
                     local book_id = provider == "aknigame"
-                        and ("audiobooks-candidate:aknigame:" .. tostring(book.bookId) .. ":" .. tostring(book.slug))
+                        and ("audiobooks-dev-candidate:aknigame:" .. tostring(book.bookId) .. ":" .. tostring(book.slug))
                         or (provider == "knigavuhe"
-                            and ("audiobooks-candidate:knigavuhe:" .. tostring(book.bookId))
-                            or ("audiobooks-candidate:aknigi24:" .. tostring(book.slug or book.bookId)))
+                            and ("audiobooks-dev-candidate:knigavuhe:" .. tostring(book.bookId))
+                            or ("audiobooks-dev-candidate:aknigi24:" .. tostring(book.slug or book.bookId)))
                     items[#items + 1] = {
                         ID = book_id,
                         Title = tostring(book.title or result.title or "Без названия"),
@@ -1335,20 +1497,33 @@ return {
                     return { error = "Неизвестный источник аудиокниги.", state = state() }
                 end
                 if not book then return { error = fetch_err or "Книга больше недоступна.", state = state() } end
+                if type(pending_book_followup) == "table" and pending_book_followup.stage == "confirm"
+                    and candidate_token(pending_book_followup.candidate) == id then
+                    pending_book_followup = nil
+                end
                 local msg, play_err = start_book(book, true)
                 if play_err then return { error = play_err, state = state() } end
                 return { value = msg, state = state() }
             end
-            return { error = "ID дорожки не принадлежит плагину аудиокниг.", state = state() }
+            return { error = "ID дорожки не принадлежит dev-версии плагина аудиокниг.", state = state() }
         end
         if op == "play" then
             local query = tostring(args.query or args.id or "")
+            local confirmation = normalize_text(query):gsub("[%?!%.]+$", "")
+            local affirmative = confirmation == "да" or confirmation == "давай" or confirmation == "включай"
+                or confirmation == "начинай" or confirmation == "начнем" or confirmation == "начнём"
+                or confirmation == "конечно" or confirmation == "угу" or confirmation == "хорошо"
+                or confirmation:match("^да[%s,]+") ~= nil
+            if affirmative and type(pending_book_followup) == "table" and pending_book_followup.stage == "confirm" then
+                local message = process_pending_book_followup(query, active_scope())
+                if message then return { value = message, state = state() } end
+            end
             if query == "" or args.autoplay == true or query == "продолжи" or query == "продолжить" then
                 local msg, err = resume_book()
                 if err then return { error = err, state = state() } end
                 return { value = msg, state = state() }
             end
-            local book, book_err = resolve_book_query(query)
+            local book, book_err = resolve_book_query(query, { fast = true })
             if not book then return { value = book_err or "Ничего не найдено.", state = state() } end
             local msg, play_err = start_book(book, true)
             if play_err then return { error = play_err, state = state() } end
@@ -1367,7 +1542,7 @@ return {
                 local record = prune_positions(scope)[position_key_for(provider, book_id)]
                 if type(record) == "table" and source_enabled(provider) then records[1] = record end
             else
-                provider, book_id = playlist_id:match("^audiobooks-tracked:([^:]+):(%d+)$")
+                provider, book_id = playlist_id:match("^audiobooks-dev-tracked:([^:]+):(%d+)$")
                 if provider == "aknigi24" or provider == "knigavuhe" or provider == "aknigame" then
                     scope = active_scope()
                     local record = prune_positions(scope)[position_key_for(provider, book_id)]
@@ -1418,7 +1593,7 @@ return {
             for _, speaker in ipairs(known_speakers()) do
                 local books = book_items_for_scope(speaker.id)
                 playlists[#playlists + 1] = {
-                    ID = "audiobooks-profile:" .. speaker.id,
+                    ID = "audiobooks-dev-profile:" .. speaker.id,
                     Title = scope_label(speaker.id),
                     Author = tostring(#books) .. " книг",
                     kind = "playlist",
@@ -1430,7 +1605,7 @@ return {
             if next(shared_positions) ~= nil then
                 local books = book_items_for_scope(SHARED_SCOPE)
                 playlists[#playlists + 1] = {
-                    ID = "audiobooks-profile:shared",
+                    ID = "audiobooks-dev-profile:shared",
                     Title = "Без профиля",
                     Author = tostring(#books) .. " книг",
                     kind = "playlist",
@@ -1464,7 +1639,7 @@ return {
             local token, provider, book_id = playlist_id:match("^audiobooks%-dev%-book:([^:]+):([^:]+):(%d+)$")
             local scope = token and parse_scope_token(token) or nil
             if not token then
-                provider, book_id = playlist_id:match("^audiobooks-tracked:([^:]+):(%d+)$")
+                provider, book_id = playlist_id:match("^audiobooks-dev-tracked:([^:]+):(%d+)$")
                 if provider == "aknigi24" or provider == "knigavuhe" or provider == "aknigame" then
                     scope = active_scope()
                 end
@@ -1496,7 +1671,7 @@ return {
                 elseif tonumber(record.chapter) == chapter_id and (tonumber(record.pos) or 0) > 0 then
                     title = title .. " (" .. tracked_status(record) .. ")"
                 end
-                local track_id = "audiobooks-chapter:" .. scope_token(scope) .. ":" .. provider .. ":" .. book_id .. ":" .. tostring(chapter_id)
+                local track_id = "audiobooks-dev-chapter:" .. scope_token(scope) .. ":" .. provider .. ":" .. book_id .. ":" .. tostring(chapter_id)
                 local author = tostring(book.author or "")
                 if trim(book.reader) ~= "" then author = author .. (author ~= "" and " · " or "") .. "озв. " .. trim(book.reader) end
                 chapters[#chapters + 1] = {

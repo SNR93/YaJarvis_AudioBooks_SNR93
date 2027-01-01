@@ -112,9 +112,9 @@ local function pick_best_slug(results, query)
     return best
 end
 
-local function fetch_search(query)
+local function fetch_search(query, timeout_ms)
     if not source_enabled("aknigi24") then return nil, "Источник Aknigi24 выключен в настройках плагина." end
-    local html, err = fetch_page("/search?q=" .. jarvis.urlencode(query))
+    local html, err = fetch_page("/search?q=" .. jarvis.urlencode(query), timeout_ms)
     if not html then return nil, err end
     local results = parse_search_results(html)
     if #results == 0 then return nil, "Ничего не найдено." end

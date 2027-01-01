@@ -59,7 +59,7 @@ local function chapter_queue(book)
     for _, id in ipairs(ids) do
         if id ~= tonumber(book.chapter) then
             items[#items + 1] = {
-                ID = "audiobooks-chapter:" .. tostring(book.provider or "aknigi24") .. ":" .. tostring(book.bookId) .. ":" .. tostring(id),
+                ID = "audiobooks-dev-chapter:" .. tostring(book.provider or "aknigi24") .. ":" .. tostring(book.bookId) .. ":" .. tostring(id),
                 Title = (book.provider == "knigavuhe" or book.provider == "aknigame") and chapter_title(book, id)
                     or ("Глава " .. tostring(id) .. " из " .. tostring(total)),
                 Author = (book.provider == "knigavuhe" or book.provider == "aknigame")
